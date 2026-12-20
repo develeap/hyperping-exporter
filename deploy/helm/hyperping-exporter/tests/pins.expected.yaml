@@ -3,9 +3,9 @@
 helm_kind_action_min_tag: v1.14.0
 kind_min_tag: v0.31.0
 kindest_node_minor: v1.34
-actions_checkout_tag: v6
-azure_setup_helm_tag: v5.0.0
-actions_setup_python_tag: v6.2.0
+actions_checkout_tag: v7
+azure_setup_helm_tag: v5.1.0
+actions_setup_python_tag: v7.1.0
 # datreeio/CRDs-catalog ref. The repo has not cut a tag since v0.0.12
 # (2023-07-02) but main is actively maintained, and the schemas the chart
 # needs (external-secrets.io/v1, cilium.io/v2 enableDefaultDeny, etc.) only
