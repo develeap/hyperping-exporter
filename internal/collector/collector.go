@@ -1,6 +1,8 @@
 // Copyright (c) 2026 Develeap
 // SPDX-License-Identifier: MIT
 
+// Package collector implements a Prometheus collector that exposes Hyperping
+// monitor, healthcheck, outage, SLA, and MCP-derived metrics.
 package collector
 
 import (
@@ -38,11 +40,11 @@ const (
 	CacheModeTiered
 )
 
-// CollectorOption configures a Collector after construction.
-type CollectorOption func(*Collector)
+// Option configures a Collector after construction.
+type Option func(*Collector)
 
 // WithCacheMode selects the cache refresh strategy.
-func WithCacheMode(m CacheMode) CollectorOption {
+func WithCacheMode(m CacheMode) Option {
 	return func(c *Collector) {
 		c.cacheMode = m
 	}
@@ -53,7 +55,7 @@ func WithCacheMode(m CacheMode) CollectorOption {
 // the Helm chart's validateTierTTLs (hot >= 30s, warm >= 60s, cold >= 300s);
 // the floors are intentionally NOT re-enforced here because legitimate test
 // callers need millisecond-scale TTLs.
-func WithTierTTLs(hot, warm, cold time.Duration) CollectorOption {
+func WithTierTTLs(hot, warm, cold time.Duration) Option {
 	return func(c *Collector) {
 		c.hotTTL = hot
 		c.warmTTL = warm
@@ -72,7 +74,7 @@ func WithTierTTLs(hot, warm, cold time.Duration) CollectorOption {
 // disabled would produce no scrape and trap /readyz at "not ready"
 // forever. The hot parameter is accepted for symmetry and is enforced
 // at parse time by the operator-facing config layer (main.parseConfig).
-func WithTierEnable(hot, warm, cold bool) CollectorOption {
+func WithTierEnable(hot, warm, cold bool) Option {
 	return func(c *Collector) {
 		c.hotEnabled = hot
 		c.warmEnabled = warm
@@ -84,7 +86,7 @@ func WithTierEnable(hot, warm, cold bool) CollectorOption {
 // WithExcludePattern sets a compiled RE2 regex; any monitor whose Name matches
 // is dropped from the monitor list immediately after the API fetch, before any
 // metric computation or tenant aggregate calculation.
-func WithExcludePattern(rx *regexp.Regexp) CollectorOption {
+func WithExcludePattern(rx *regexp.Regexp) Option {
 	return func(c *Collector) {
 		c.excludePattern = rx
 	}
@@ -94,7 +96,7 @@ func WithExcludePattern(rx *regexp.Regexp) CollectorOption {
 // refresh, rate-limit, partial refresh). The same MCPMetrics value should be
 // supplied to NewObservedTransport so transport-layer and refresh-layer
 // counters share one registration.
-func WithMCPMetrics(m *MCPMetrics) CollectorOption {
+func WithMCPMetrics(m *MCPMetrics) Option {
 	return func(c *Collector) {
 		c.mcpMetrics = m
 	}
@@ -104,7 +106,7 @@ func WithMCPMetrics(m *MCPMetrics) CollectorOption {
 // metric Desc this Collector produces. Empty string collapses to "default"
 // so legacy single-project deployments still see a stable label set on
 // every series.
-func WithProject(id string) CollectorOption {
+func WithProject(id string) Option {
 	return func(c *Collector) {
 		c.project = id
 	}
@@ -117,7 +119,7 @@ func WithProject(id string) CollectorOption {
 // an unknown-period label. Callers that don't supply WithPeriods inherit
 // defaultReportPeriods (["24h","7d","30d"]) which preserves the legacy
 // fetch/emit behaviour byte-for-byte.
-func WithPeriods(periods []string) CollectorOption {
+func WithPeriods(periods []string) Option {
 	return func(c *Collector) {
 		// Defensive copy so a caller mutating their slice after
 		// constructing the Collector does not silently change emission.
@@ -466,7 +468,7 @@ type Collector struct {
 var _ prometheus.Collector = (*Collector)(nil)
 
 // NewCollector creates a new Hyperping metrics collector.
-func NewCollector(api HyperpingAPI, mcp *hyperping.MCPClient, cacheTTL time.Duration, logger *slog.Logger, namespace string, opts ...CollectorOption) *Collector {
+func NewCollector(api HyperpingAPI, mcp *hyperping.MCPClient, cacheTTL time.Duration, logger *slog.Logger, namespace string, opts ...Option) *Collector {
 	c := &Collector{
 		api:               api,
 		mcp:               mcp,
@@ -752,6 +754,21 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 					}
 					uuid := m.UUID
 
+					// Buffer per-monitor results in stack-local vars so the
+					// shared mu is taken once per monitor instead of once per
+					// fetch. The `OK` flags distinguish "fetched zero" from
+					// "did not fetch", which matters because an unsuccessful
+					// call must not overwrite a previously-cached value.
+					var (
+						rtVal     float64
+						rtOK      bool
+						mttaVal   float64
+						mttaOK    bool
+						anomCount int
+						anomScore float64
+						anomOK    bool
+					)
+
 					// 1. Response Time
 					//
 					// v0.7.0 BREAKING: GetMonitorResponseTime now takes
@@ -763,9 +780,8 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 						report, err := c.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
 						cancel()
 						if err == nil && report != nil {
-							mu.Lock()
-							res.responseTime[uuid] = report.AvgResponseTime
-							mu.Unlock()
+							rtVal = report.AvgResponseTime
+							rtOK = true
 						} else if ctx.Err() != nil {
 							return
 						} else if err != nil {
@@ -787,9 +803,8 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 						report, err := c.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
 						cancel()
 						if err == nil && report != nil {
-							mu.Lock()
-							res.mtta[uuid] = report.Mtta
-							mu.Unlock()
+							mttaVal = report.Mtta
+							mttaOK = true
 						} else if ctx.Err() != nil {
 							return
 						} else if err != nil {
@@ -804,16 +819,13 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 						anomalies, err := c.mcp.GetMonitorAnomalies(opCtx, uuid)
 						cancel()
 						if err == nil {
-							mu.Lock()
-							res.anomalyCount[uuid] = len(anomalies)
-							maxScore := 0.0
+							anomCount = len(anomalies)
 							for _, a := range anomalies {
-								if a.Score > maxScore {
-									maxScore = a.Score
+								if a.Score > anomScore {
+									anomScore = a.Score
 								}
 							}
-							res.anomalyScore[uuid] = maxScore
-							mu.Unlock()
+							anomOK = true
 						} else if ctx.Err() != nil {
 							return
 						} else {
@@ -821,6 +833,22 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 							c.logger.Debug("failed to fetch anomalies", "uuid", uuid, "error", err)
 						}
 					}
+
+					if !rtOK && !mttaOK && !anomOK {
+						continue
+					}
+					mu.Lock()
+					if rtOK {
+						res.responseTime[uuid] = rtVal
+					}
+					if mttaOK {
+						res.mtta[uuid] = mttaVal
+					}
+					if anomOK {
+						res.anomalyCount[uuid] = anomCount
+						res.anomalyScore[uuid] = anomScore
+					}
+					mu.Unlock()
 				}
 			}
 		}()
