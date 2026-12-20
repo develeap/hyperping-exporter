@@ -29,10 +29,10 @@ jobs:
     name: Verify module
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.26.4'
+          go-version: '1.26.12'
           cache: true
       - name: Check go.mod tidy
         run: |
@@ -44,10 +44,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: verify
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.26.4'
+          go-version: '1.26.12'
           cache: true
       - run: go build ./...
       - run: go vet ./...
@@ -64,10 +64,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: verify
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.26.4'
+          go-version: '1.26.12'
           cache: true
       # Install from source so the binary is compiled with Go 1.26,
       # which allows it to analyse go 1.26.x modules without the
@@ -82,10 +82,10 @@ jobs:
     runs-on: ubuntu-latest
     needs: verify
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.26.4'
+          go-version: '1.26.12'
           cache: true
       - name: govulncheck
         run: |
@@ -94,10 +94,25 @@ jobs:
       - name: License compliance
         run: |
           go mod download
+          # Capture explicitly so a `go list` failure aborts the step. Without
+          # this, an empty substitution would silently produce a 0-iteration
+          # loop and a false PASS.
+          if ! mods=$(go list -m -f '{{.Dir}}' all); then
+            echo "FAIL: could not list dependency modules"
+            exit 1
+          fi
           FAIL=0
-          for dir in $(go list -m -f '{{.Dir}}' all 2>/dev/null | grep -v '^$'); do
+          for dir in $mods; do
             for f in "$dir/LICENSE" "$dir/LICENCE" "$dir/LICENSE.md" "$dir/LICENCE.md" "$dir/LICENSE.txt" "$dir/COPYING"; do
-              if [ -f "$f" ] && grep -qliE 'GNU GENERAL PUBLIC LICENSE.*Version 3|GNU AFFERO|SSPL|EUPL' "$f" 2>/dev/null; then
+              # head -20 limits the regex to the license header. Without this
+              # bound, MPL 2.0 license bodies false-match because their
+              # "Secondary License" section names AGPL by reference (line ~71).
+              # The regex intentionally drops the "Version 3" qualifier on GPL
+              # (any GPL version is copyleft for our purposes; the title and
+              # version sit on different lines so the qualifier never matched
+              # anyway) and uses the SSPL full name; EUPL is matched by
+              # abbreviation, which appears on the title line of standard files.
+              if [ -f "$f" ] && head -20 "$f" | grep -qiE 'GNU GENERAL PUBLIC LICENSE|GNU AFFERO|Server Side Public License|EUPL' 2>/dev/null; then
                 echo "FAIL: copyleft license detected in $f"
                 FAIL=1
               fi
@@ -110,7 +125,7 @@ jobs:
     name: Validate Prometheus rules
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Image pinned by digest for supply-chain reproducibility, matching the
       # rest of the workflow's habit of pinning actions by SHA.
       # promtool check rules validates PromQL syntax. promtool test rules
@@ -143,10 +158,10 @@ jobs:
           - { goos: linux,   goarch: arm,  goarm: "6" }
           - { goos: linux,   goarch: "386" }
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.26.4'
+          go-version: '1.26.12'
           cache: true
       - name: Cross-compile ${{ matrix.goos }}/${{ matrix.goarch }}
         env:
@@ -163,10 +178,10 @@ jobs:
       contents: read
       statuses: write
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version: '1.26.4'
+          go-version: '1.26.12'
           cache: true
       - name: Build binary
         run: CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o hyperping-exporter .
