@@ -105,7 +105,7 @@ func RegisterBridgeCallbacks(provider *sdkmetric.MeterProvider, sources []Collec
 // hot path easier to profile and lets tests inject instruments directly.
 func buildObserveFunc(
 	sources []CollectorSource,
-	namespace string,
+	_ string,
 	monitorUp metric.Float64ObservableGauge,
 	slaRatio metric.Float64ObservableGauge,
 	dataAge metric.Float64ObservableGauge,
@@ -114,7 +114,7 @@ func buildObserveFunc(
 	responseTime metric.Float64ObservableGauge,
 	mtta metric.Float64ObservableGauge,
 ) metric.Callback {
-	return func(ctx context.Context, o metric.Observer) error {
+	return func(_ context.Context, o metric.Observer) error {
 		for _, src := range sources {
 			snap := src.TakeSnapshot()
 			project := src.Project()
