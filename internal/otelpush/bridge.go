@@ -248,7 +248,7 @@ func RegisterBridgeCallbacks(provider *sdkmetric.MeterProvider, sources []Collec
 
 // buildObserveFunc returns the callback function passed to RegisterCallback.
 func buildObserveFunc(sources []CollectorSource, instr bridgeInstruments) metric.Callback {
-	return func(ctx context.Context, o metric.Observer) error {
+	return func(_ context.Context, o metric.Observer) error {
 		for _, src := range sources {
 			snap := src.TakeSnapshot()
 			project := src.Project()
@@ -368,7 +368,7 @@ func emitSLAMetrics(
 ) {
 	for period, reports := range snap.Reports {
 		for _, r := range reports {
-			o.ObserveFloat64(slaRatio, r.SLA,
+			o.ObserveFloat64(slaRatio, r.SLA/100.0,
 				metric.WithAttributes(
 					attribute.String("uuid", r.UUID),
 					attribute.String("period", period),
