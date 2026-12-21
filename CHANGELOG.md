@@ -11,6 +11,9 @@ All notable changes to this project will be documented in this file.
   `github.com/develeap/hyperping-go` v0.7.1). The develeap module is
   deprecated in favour of it. Only the import path changed; no metric,
   flag or behaviour changes.
+- Dependency updates: `otlpmetricgrpc` v1.48.0 (now matching `otlpmetrichttp`
+  and the rest of OpenTelemetry), `prometheus/exporter-toolkit` v0.21.0, plus
+  refreshed indirect modules (`x/time`, `genproto`, `grpc-gateway`, ...).
 
 ## [1.8.2]
 
