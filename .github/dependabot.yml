@@ -8,7 +8,7 @@ updates:
     groups:
       hyperping-go:
         patterns:
-          - "github.com/develeap/hyperping-go"
+          - "github.com/hyperping/hyperping-go"
 
   - package-ecosystem: github-actions
     directory: "/"

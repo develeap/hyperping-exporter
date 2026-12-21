@@ -516,7 +516,7 @@ The full Docker Compose stack auto-provisions all four via `deploy/grafana/provi
 
 ## Relationship to terraform-provider-hyperping
 
-This exporter shares the same API client as [develeap/terraform-provider-hyperping](https://github.com/develeap/terraform-provider-hyperping) via the [`github.com/develeap/hyperping-go`](https://github.com/develeap/hyperping-go) module. There is no runtime dependency on the provider.
+This exporter shares the same API client as [hyperping/terraform-provider-hyperping](https://github.com/hyperping/terraform-provider-hyperping) via the [`github.com/hyperping/hyperping-go`](https://github.com/hyperping/hyperping-go) module. Both are now maintained by Hyperping; they began life as `develeap/hyperping-go` and `develeap/terraform-provider-hyperping`. There is no runtime dependency on the provider.
 
 ---
 

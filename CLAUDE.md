@@ -26,7 +26,7 @@ go test -run TestFunctionName ./internal/collector/
 
 One internal package:
 
-- **`internal/collector/`** — Implements `prometheus.Collector`. Fetches data via `github.com/develeap/hyperping-go` (REST client + MCP client), caches results with a configurable TTL (default 60s), and maps API entities to 35+ Prometheus metric descriptors covering monitor status, SLA, outages, healthchecks, MCP response-time/MTTA/anomaly metrics, and tenant-level aggregates.
+- **`internal/collector/`** — Implements `prometheus.Collector`. Fetches data via `github.com/hyperping/hyperping-go` (REST client + MCP client), caches results with a configurable TTL (default 60s), and maps API entities to 35+ Prometheus metric descriptors covering monitor status, SLA, outages, healthchecks, MCP response-time/MTTA/anomaly metrics, and tenant-level aggregates.
 
 The REST and MCP calls run in parallel on each cache refresh. MCP metrics use a worker pool of 10 concurrent goroutines with an 8-second per-call timeout; MCP failure is non-fatal (REST metrics remain available).
 

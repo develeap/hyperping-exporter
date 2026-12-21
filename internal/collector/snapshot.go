@@ -6,7 +6,7 @@ package collector
 import (
 	"time"
 
-	hyperping "github.com/develeap/hyperping-go"
+	hyperping "github.com/hyperping/hyperping-go"
 )
 
 // SanitizeURL strips query parameters and fragments from raw, matching the

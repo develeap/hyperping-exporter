@@ -8,7 +8,7 @@ import (
 	"errors"
 	"strings"
 
-	hyperping "github.com/develeap/hyperping-go"
+	hyperping "github.com/hyperping/hyperping-go"
 )
 
 // ObservedTransport wraps a hyperping.MCPTransport and increments the

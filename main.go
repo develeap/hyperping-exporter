@@ -29,7 +29,7 @@ import (
 	"github.com/prometheus/exporter-toolkit/web"
 	"gopkg.in/yaml.v3"
 
-	hyperping "github.com/develeap/hyperping-go"
+	hyperping "github.com/hyperping/hyperping-go"
 	"github.com/develeap/hyperping-exporter/internal/collector"
 	"github.com/develeap/hyperping-exporter/internal/otelpush"
 )

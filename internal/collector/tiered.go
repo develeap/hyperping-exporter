@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	hyperping "github.com/develeap/hyperping-go"
+	hyperping "github.com/hyperping/hyperping-go"
 )
 
 // tieredRefresher owns the three independent HOT/WARM/COLD refresh loops

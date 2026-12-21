@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- The Hyperping API client now comes from the official module
+  `github.com/hyperping/hyperping-go` v0.11.0 (was
+  `github.com/develeap/hyperping-go` v0.7.1). The develeap module is
+  deprecated in favour of it. Only the import path changed; no metric,
+  flag or behaviour changes.
+
 ## [1.8.2]
 
 ### Fixed
