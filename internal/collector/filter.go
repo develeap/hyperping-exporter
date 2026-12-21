@@ -6,7 +6,7 @@ package collector
 import (
 	"regexp"
 
-	hyperping "github.com/develeap/hyperping-go"
+	hyperping "github.com/hyperping/hyperping-go"
 )
 
 // filterMonitorsByName splits monitors into kept and excluded slices.

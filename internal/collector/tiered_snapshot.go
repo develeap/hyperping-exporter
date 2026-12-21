@@ -6,7 +6,7 @@ package collector
 import (
 	"time"
 
-	hyperping "github.com/develeap/hyperping-go"
+	hyperping "github.com/hyperping/hyperping-go"
 )
 
 // hotSnapshot is the per-tick result of the HOT tier refresh.

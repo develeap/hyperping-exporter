@@ -25,7 +25,7 @@ import (
 	"testing"
 	"time"
 
-	hyperping "github.com/develeap/hyperping-go"
+	hyperping "github.com/hyperping/hyperping-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

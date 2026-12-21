@@ -16,7 +16,7 @@ import (
 
 	"github.com/develeap/hyperping-exporter/internal/collector"
 	"github.com/develeap/hyperping-exporter/internal/otelpush"
-	hyperping "github.com/develeap/hyperping-go"
+	hyperping "github.com/hyperping/hyperping-go"
 )
 
 // bridgeFixture creates a MeterProvider with a ManualReader, registers bridge
