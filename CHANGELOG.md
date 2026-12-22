@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-22
+
 ### Added
 
 - **OTLP push mode** for non-Prometheus backends (Honeycomb, Grafana Cloud,
