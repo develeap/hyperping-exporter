@@ -705,14 +705,14 @@ func filterUUIDMap[V any](m map[string]V, includedUUIDs map[string]struct{}) map
 	return out
 }
 
-// fetchMcpDataForTier wraps the existing per-monitor MCP fetch logic with a
-// tier label. It defers to a small loop-style fetch instead of reusing
-// Collector.fetchMcpData because the tier path does not need the
-// "merge with previous cached values" behaviour: WARM's previous snapshot
-// is read separately and stitched in buildCollectorSnapshot only if the
-// new snapshot leaves a key absent. The tier label is plumbed into the
-// MCPMetrics.PartialRefreshTotal counter so operators can distinguish
-// HOT-tier-driven partials (currently none) from WARM-tier ones.
+// fetchMcpDataForTier is the tiered-mode counterpart of
+// Collector.fetchMcpData, with a tier label. It is a separate loop rather than
+// a shared implementation on purpose: the two paths differ in MTTA handling
+// (per-uuid entry here, aggregate in legacy), succeeded counting, seed source
+// (WARM snapshot here, cache indexes in legacy), deadline-partial semantics and
+// nil-client shape. mcp_fetch_parity_test.go pins each difference; read it
+// before attempting to merge them. The tier label is plumbed into logs so
+// operators can tell WARM-driven partials apart.
 func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hyperping.Monitor, tier string) (mcpData, error) {
 	if t.mcp == nil {
 		return mcpData{
@@ -724,9 +724,9 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 	}
 
 	// Seed result maps from the previous WARM snapshot so per-monitor
-	// failures retain stale values rather than dropping the series. This
-	// mirrors Collector.fetchMcpData's semantics, just sourced from the
-	// per-tier snapshot instead of the legacy cache.
+	// failures retain stale values rather than dropping the series. Similar
+	// to Collector.fetchMcpData, but sourced from the per-tier snapshot
+	// instead of the legacy cache.
 	res := mcpData{
 		responseTime: map[string]float64{},
 		mtta:         map[string]float64{},

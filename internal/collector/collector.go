@@ -722,6 +722,11 @@ type mcpData struct {
 
 // fetchMcpData fetches advanced metrics from the MCP server in parallel.
 // It uses a worker pool to limit concurrency and handles per-monitor failures gracefully.
+//
+// This is intentionally not merged with tieredRefresher.fetchMcpDataForTier:
+// the two differ in MTTA handling, succeeded counting, seed source,
+// deadline-partial semantics and nil-client shape. See
+// mcp_fetch_parity_test.go, which pins each difference.
 func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monitor) (mcpData, error) {
 	if c.mcp == nil {
 		return mcpData{}, nil
