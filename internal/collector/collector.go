@@ -675,7 +675,7 @@ func (c *Collector) callMcp(ctx context.Context, call func(ctx context.Context) 
 		if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
 			delay = min(max(delay, time.Duration(apiErr.RetryAfter)*time.Second), mcpMaxBackoff)
 		}
-		delay = delay/2 + rand.N(delay/2+1)
+		delay = delay/2 + rand.N(delay/2+1) //nolint:gosec // G404: backoff jitter is not security-sensitive
 		c.logger.Debug("MCP rate limited; backing off", "attempt", attempt, "delay", delay)
 		timer := time.NewTimer(delay)
 		select {
