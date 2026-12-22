@@ -335,7 +335,7 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	flag.DurationVar(&cfg.otlpInterval, "otlp-interval", 60*time.Second, "OTLP push interval.")
 	flag.BoolVar(&cfg.otlpInsecure, "otlp-insecure", false, "Disable TLS for OTLP transport (dev/localhost only). Env: OTEL_EXPORTER_OTLP_INSECURE.")
 	flag.StringVar(&cfg.periods, "periods", "", `Comma-separated SLA report windows for single-key mode (allowed: 24h,7d,30d,90d,365d; default "24h,7d,30d"). hyperping_tenant_health_score requires 30d. Not valid with --projects-file (set periods per project). Env: HYPERPING_PERIODS.`)
-	flag.BoolVar(&cfg.disableMetricsEndpoint, "disable-metrics-endpoint", false, "Skip the Prometheus HTTP metrics endpoint entirely. Requires --otlp-endpoint. Env: HYPERPING_DISABLE_METRICS_ENDPOINT.")
+	flag.BoolVar(&cfg.disableMetricsEndpoint, "disable-metrics-endpoint", false, "Skip the Prometheus HTTP metrics endpoint entirely. Requires --otlp-endpoint. Push-only mode does not export client/MCP internals, build_info or project_ready. Env: HYPERPING_DISABLE_METRICS_ENDPOINT.")
 	flag.Parse()
 
 	// HYPERPING_PROJECTS_FILE env fallback (mirrors --api-key/HYPERPING_API_KEY pattern).

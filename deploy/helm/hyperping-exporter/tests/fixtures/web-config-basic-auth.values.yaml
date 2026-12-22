@@ -1,3 +1,4 @@
+scrapeAnnotations: false
 config:
   apiKey: x
   webConfigSecret:

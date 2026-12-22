@@ -806,6 +806,26 @@ def main() -> int:
               "servicemonitor-enabled: interval passes through")
     assert_scalars_clean(rendered, "servicemonitor-enabled")
 
+    # Case SA1 — annotation scrape + ServiceMonitor would double-scrape: fail at render.
+    assert_fail("SA1-servicemonitor-with-annotations",
+                "servicemonitor-with-annotations-fails.values.yaml",
+                "scrapeAnnotations")
+
+    # Case SA2 — opting out of the annotations lets the ServiceMonitor render.
+    rendered = helm_template("servicemonitor-no-annotations.values.yaml")
+    assert find_all(rendered, "ServiceMonitor"), "FAIL SA2: ServiceMonitor missing"
+    annos = find_deployment(rendered)["spec"]["template"]["metadata"].get("annotations") or {}
+    assert not [k for k in annos if k.startswith("prometheus.io/")], \
+        f"FAIL SA2: prometheus.io/* annotations must be absent; got {annos!r}"
+    print("PASS SA2: ServiceMonitor renders, prometheus.io/* annotations absent")
+
+    # Case SA3 — scrapeAnnotations=false alone drops the annotations.
+    rendered = helm_template("scrape-annotations-off.values.yaml")
+    annos = find_deployment(rendered)["spec"]["template"]["metadata"].get("annotations") or {}
+    assert not [k for k in annos if k.startswith("prometheus.io/")], \
+        f"FAIL SA3: prometheus.io/* annotations must be absent; got {annos!r}"
+    print("PASS SA3: scrapeAnnotations=false drops prometheus.io/* annotations")
+
     # Case DM3 — serviceMonitor.enabled=true + disableMetricsEndpoint=true:
     # the ServiceMonitor guard `if and serviceMonitor.enabled (not disableMetricsEndpoint)`
     # must suppress the resource so Prometheus does not try to scrape a
@@ -1252,7 +1272,9 @@ def main() -> int:
     print("PASS WC1: web-config volume and mount")
     assert_eq(find_deployment(rendered)["spec"]["template"]["metadata"]["annotations"]
               ["prometheus.io/scheme"], "https", "WC1: prometheus.io/scheme annotation")
-    ep = find_all(rendered, "ServiceMonitor")[0]["spec"]["endpoints"][0]
+    assert not find_all(rendered, "ServiceMonitor"), "FAIL WC1: ServiceMonitor must stay off by default"
+    rendered_sm = helm_template("web-config-tls-servicemonitor.values.yaml")
+    ep = find_all(rendered_sm, "ServiceMonitor")[0]["spec"]["endpoints"][0]
     assert_eq(ep["scheme"], "https", "WC1: ServiceMonitor scheme https")
     assert_eq(ep["tlsConfig"]["serverName"], "hyperping-exporter", "WC1: ServiceMonitor tlsConfig")
     assert_eq(c["securityContext"]["readOnlyRootFilesystem"], True,

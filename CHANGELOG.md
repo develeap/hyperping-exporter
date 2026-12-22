@@ -31,6 +31,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Chart: `scrapeAnnotations` (default `true`) controls the `prometheus.io/*` Pod annotations; `serviceMonitor.enabled` together with `scrapeAnnotations: true` now fails at render time to prevent double scraping. Set `scrapeAnnotations=false` when using the ServiceMonitor.
+- Push-only mode limitation documented: client/MCP internals, `build_info` and `project_ready` are not exported over OTLP.
 - `hyperping_cache_ttl_seconds` reports the effective hot TTL in tiered mode.
 - The Hyperping API client now comes from the official module
   `github.com/hyperping/hyperping-go` v0.11.0 (was
@@ -62,6 +64,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `sanitizeURL` strips userinfo from schemeless (`user:pass@host/path`) and protocol-relative (`//user:pass@host`) monitor URLs.
 - Tiered mode: an enabled tier that has never succeeded now emits
   `hyperping_data_age_seconds` counting from process start, so
   `HyperpingDataStale` fires for a warm/cold tier failing from boot.

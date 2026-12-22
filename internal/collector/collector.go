@@ -1590,9 +1590,12 @@ func countOpenIncidents(incidents []hyperping.Incident) int {
 // On parse failure it falls back to string surgery so that neither query
 // params nor userinfo are leaked even when the URL is malformed.
 func sanitizeURL(raw string) string {
+	// Strip userinfo by string surgery first: url.Parse leaves it in place for
+	// schemeless inputs such as "user:pass@host/path" (parsed as scheme "user").
+	raw = stripUserinfo(trimAtQueryOrFragment(raw))
 	u, err := url.Parse(raw)
 	if err != nil {
-		return capLabel(stripUserinfo(trimAtQueryOrFragment(raw)))
+		return capLabel(raw)
 	}
 	u.User = nil
 	u.RawQuery = ""
@@ -1609,20 +1612,21 @@ func trimAtQueryOrFragment(raw string) string {
 }
 
 // stripUserinfo removes a "user[:pass]@" prefix from the authority of a
-// scheme://authority/path string. An '@' that appears after the authority
-// (in the path) is left alone.
+// scheme://authority/path, //authority/path or schemeless authority/path
+// string. An '@' that appears after the authority (in the path) is left alone.
 func stripUserinfo(raw string) string {
-	_, rest, found := strings.Cut(raw, "://")
-	if !found {
-		return raw
+	prefix, rest := "", raw
+	if scheme, after, found := strings.Cut(raw, "://"); found && !strings.Contains(scheme, "/") {
+		prefix, rest = scheme+"://", after
+	} else if strings.HasPrefix(raw, "//") {
+		prefix, rest = "//", raw[2:]
 	}
 	authority, _, _ := strings.Cut(rest, "/")
 	at := strings.LastIndex(authority, "@")
 	if at == -1 {
 		return raw
 	}
-	scheme := raw[:len(raw)-len(rest)]
-	return scheme + rest[at+1:]
+	return prefix + rest[at+1:]
 }
 
 // maxLabelValueBytes caps every monitor-name-derived label value so a
