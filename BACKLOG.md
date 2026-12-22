@@ -4,9 +4,11 @@ Issues identified during code review and PR #6 (`fix/code-review-issues`) review
 
 ---
 
+> File paths prefixed `hyperping-go` refer to the REST client, which was extracted from this repo into `github.com/hyperping/hyperping-go`.
+
 ## Critical
 
-- [x] **C1** `internal/client/client.go` - SSRF via `WithBaseURL()`: `validateBaseURL` rejects non-HTTPS/non-localhost URLs; nolint comment references the correct function
+- [x] **C1** `hyperping-go` `client/client.go` - SSRF via `WithBaseURL()`: `validateBaseURL` rejects non-HTTPS/non-localhost URLs; nolint comment references the correct function
 - [x] **C2** `deploy/docker-compose.yml` - Grafana password: now requires `GRAFANA_ADMIN_PASSWORD` env var (errors on missing)
 - [x] **C3** `deploy/docker-compose.yml` - Prometheus `--web.enable-lifecycle` removed
 - [x] **C4** `deploy/k8s/secret.yaml.example` - Placeholder is in `.example` file only; deployment uses `secretKeyRef`; `.gitignore` blocks `secret.yaml`
@@ -16,11 +18,11 @@ Issues identified during code review and PR #6 (`fix/code-review-issues`) review
 ## High
 
 - [x] **H1** `internal/collector/collector.go` - `IsReady()` uses `everSucceeded` latch; never reverts to false after first success. Staleness is surfaced by `hyperping_data_age_seconds`
-- [x] **H2** `internal/client/outages.go` - `ListOutages` pagination reduced from 100 to 10 pages to prevent linear degradation with account age
+- [x] **H2** `hyperping-go` `client/outages.go` - `ListOutages` pagination reduced from 100 to 10 pages to prevent linear degradation with account age
 - [x] **H3** `.github/workflows/release.yml` - `goreleaser-action` pinned to SHA; goreleaser version constrained to `~> v2`
 - [x] **H4** `.github/workflows/ci.yml` - `govulncheck` pinned to `@v1.1.4`
 - [x] **H5** `internal/collector/collector.go` - `NewCollector`, `Collect`, `Refresh` all refactored under 50-line limit
-- [x] **H6** `internal/client/client.go` - `NewClient` refactored to 42 lines; circuit breaker init extracted to `newCircuitBreaker`
+- [x] **H6** `hyperping-go` `client/client.go` - `NewClient` refactored to 42 lines; circuit breaker init extracted to `newCircuitBreaker`
 - [x] **H7** `main.go` - `http.Server` now has `ReadHeaderTimeout` (10s), `ReadTimeout` (30s), and `WriteTimeout` (30s)
 - [x] **H8** `deploy/prometheus/alerts.yml` - `HyperpingCoreMonitorDown` alert references `hyperping_monitor_escalation_tier{tier="core"}` which the exporter now emits via `monitorTier` descriptor
 - [x] **H9** `main.go` - Client `Metrics` interface wired via `collector.NewClientMetrics` and `client.WithMetrics`
@@ -33,12 +35,12 @@ Issues identified during code review and PR #6 (`fix/code-review-issues`) review
 - [x] **M1** `internal/collector/collector.go` - `Collect()` uses snapshot-then-release pattern; RWMutex held only during `takeSnapshot()`
 - [x] **M2** `internal/collector/collector.go` - `url` label sanitised via `sanitizeURL()` which strips query params and fragments
 - [x] **M3** `deploy/prometheus/alerts.yml` - `HyperpingDataStale` threshold documented with formula: `threshold = 2 x cache-ttl`
-- [x] **M4** `internal/client/client.go` - Circuit breaker nil-guard is a documented option (`WithNoCircuitBreaker`) for test isolation, not a leaked hook
+- [x] **M4** `hyperping-go` `client/client.go` - Circuit breaker nil-guard is a documented option (`WithNoCircuitBreaker`) for test isolation, not a leaked hook
 - [x] **M5** `Dockerfile` - Distroless base image pinned to digest (`@sha256:...`)
 - [x] **M6** `deploy/docker-compose.yml` - All service ports bound to `127.0.0.1`
 - [x] **M7** `deploy/k8s/` - Added `NetworkPolicy` (K8s manifest + Helm template); `automountServiceAccountToken: false` and `seccompProfile` already present in raw manifests, now also in Helm template
 - [x] **M8** `.github/dependabot.yml` - `docker` ecosystem present
-- [x] **M9** `internal/client/client.go` - Env var renamed from `TF_APPEND_USER_AGENT` to `HYPERPING_APPEND_USER_AGENT`
+- [x] **M9** `hyperping-go` `client/client.go` - Env var renamed from `TF_APPEND_USER_AGENT` to `HYPERPING_APPEND_USER_AGENT`
 - [x] **M10** `deploy/helm/` - Helm template fails explicitly when neither `apiKey` nor `existingSecret` is set
 
 ---

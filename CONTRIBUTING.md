@@ -21,7 +21,7 @@ make build
 
 ## Running Tests
 
-Tests use pre-recorded HTTP interactions via [go-vcr](https://github.com/dnaeon/go-vcr). **No real API key is required** for the test suite.
+Tests use `httptest` servers and in-process fakes. **No real API key is required** for the test suite.
 
 ```bash
 make test          # runs with race detector and coverage
@@ -48,17 +48,6 @@ make govulncheck
 ```
 
 **Vulnerability scan** — `govulncheck ./...` is run as a dedicated CI job (pinned to v1.3.0); you can run it locally with `make govulncheck`. Fix any reported vulnerabilities before opening a PR.
-
-## VCR Cassettes
-
-Recorded HTTP interactions are stored in `internal/client/testdata/` as `.yaml` files. These cassettes allow the test suite to run offline and deterministically.
-
-**To update cassettes** (e.g. after adding a new API call):
-1. Delete the relevant `.yaml` file(s) in `internal/client/testdata/`
-2. Set `HYPERPING_API_KEY` to a valid key
-3. Re-run `make test` — go-vcr will record fresh interactions
-
-Commit the updated cassette files alongside your code change.
 
 ## Pull Request Requirements
 
