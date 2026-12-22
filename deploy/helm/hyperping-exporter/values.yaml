@@ -71,18 +71,31 @@ config:
   metricsPath: "/metrics"
   logLevel: "info"
   logFormat: "text"
-  # Reserved for a future chart release. Setting `webConfigFile` to a
-  # non-empty path currently aborts the render via
-  # `validateWebConfigFile`: the binary's `--web.config.file` flag puts
-  # it into TLS mode, but the chart's `livenessProbe` /
-  # `readinessProbe` use `httpGet.scheme: HTTP` and the ServiceMonitor
-  # template hardcodes `scheme: http`. Enabling TLS in isolation would
-  # leave the pod permanently NotReady and would silently break
-  # Prometheus scrapes. Run the binary without `--web.config.file`
-  # (recommended; terminate TLS with a sidecar or at the Service edge),
-  # or wait for a chart release that wires probes + ServiceMonitor +
-  # tlsConfig together.
+  # Not supported on its own (the render aborts): a path alone would not
+  # exist in the distroless image. Use `webConfigSecret` below instead.
   webConfigFile: ""
+  # TLS and/or basic auth on the metrics listener (exporter-toolkit web
+  # config, https://github.com/prometheus/exporter-toolkit/blob/master/docs/web-configuration.md).
+  # Create a Secret holding the web config file and every file it references
+  # (certificate, key), e.g.:
+  #   kubectl create secret generic exporter-web-config \
+  #     --from-file=web-config.yml --from-file=tls.crt --from-file=tls.key
+  # The Secret is mounted read-only at /etc/hyperping-web, so the web config
+  # must reference /etc/hyperping-web/tls.crt and /etc/hyperping-web/tls.key.
+  # The chart passes --web.config.file for you. The chart cannot read the
+  # Secret, so declare what it contains:
+  #   tls: true        probes use HTTPS, ServiceMonitor scheme becomes https
+  #                    (set serviceMonitor.tlsConfig to trust your CA), and
+  #                    the prometheus.io/scheme: https annotation is added.
+  #   basicAuth: true  httpGet probes cannot authenticate, so they are
+  #                    replaced by tcpSocket probes on the same port. Give
+  #                    Prometheus credentials via serviceMonitor.basicAuth.
+  # Probes that you override with a non-httpGet handler are left untouched.
+  webConfigSecret:
+    name: ""
+    key: "web-config.yml"
+    tls: false
+    basicAuth: false
   # Optional: Prometheus metric name prefix. Defaults to "hyperping" when empty.
   # Changing from the default requires updating any alert rules and Grafana
   # dashboards that reference hardcoded hyperping_* metric names.
@@ -268,8 +281,18 @@ otlp:
   protocol: "grpc"
   # Comma-separated key=value pairs for OTLP request headers.
   # Example: "Authorization=Bearer tok,X-Scope=prod"
+  # NOT RECOMMENDED for credentials: this renders as a --otlp-headers
+  # command-line argument, visible in the Pod spec and to anyone who can read
+  # the Deployment. Use headersSecretRef for bearer tokens and API keys.
+  # Mutually exclusive with headersSecretRef.
   # Env fallback: OTEL_EXPORTER_OTLP_HEADERS.
   headers: ""
+  # Read the headers from a Kubernetes Secret instead: the chart sets
+  # OTEL_EXPORTER_OTLP_HEADERS from this secretKeyRef (same comma-separated
+  # key=value format as `headers`). Both name and key are required.
+  headersSecretRef:
+    name: ""
+    key: ""
   # OTLP push interval. Must be a non-empty quoted Go duration string (e.g.
   # "60s"). The chart rejects an empty string at render time via
   # validateOtlpInterval; the binary's flag.Duration parser would also reject
@@ -278,6 +301,17 @@ otlp:
   # Disable TLS for the OTLP transport. For dev/localhost only.
   # Env fallback: OTEL_EXPORTER_OTLP_INSECURE.
   insecure: false
+
+# Extra environment variables / envFrom sources for the exporter container,
+# passed through verbatim. Names the chart manages itself (HYPERPING_API_KEY,
+# and OTEL_EXPORTER_OTLP_HEADERS when otlp.headersSecretRef is set) are
+# rejected.
+extraEnv: []
+#  - name: HTTPS_PROXY
+#    value: http://proxy.internal:3128
+extraEnvFrom: []
+#  - secretRef:
+#      name: exporter-extra-env
 
 service:
   type: ClusterIP
@@ -291,8 +325,17 @@ service:
 # distribution should set `serviceMonitor.enabled: true` explicitly. Clusters
 # that scrape via pod-annotation discovery use the prometheus.io/* annotations
 # on the Deployment (rendered unconditionally) and leave this disabled.
+# Do not combine both: a Prometheus that honours the annotations AND selects
+# this ServiceMonitor scrapes the Pod twice (duplicate series). Either exclude
+# annotated Pods from your annotation-based scrape job or keep this disabled.
 serviceMonitor:
   enabled: false
+  # Passed verbatim to the endpoint. Needed when config.webConfigSecret.tls is
+  # true and Prometheus must verify the certificate (ca/serverName/...).
+  tlsConfig: {}
+  # Passed verbatim to the endpoint (Secret key selectors for username and
+  # password). Needed when config.webConfigSecret.basicAuth is true.
+  basicAuth: {}
   namespace: ""
   interval: "60s"
   scrapeTimeout: "30s"

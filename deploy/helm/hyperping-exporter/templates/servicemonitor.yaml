@@ -19,7 +19,16 @@ spec:
   endpoints:
     - port: http
       path: {{ .Values.config.metricsPath }}
-      scheme: http
+      {{- $webCfg := .Values.config.webConfigSecret | default dict }}
+      scheme: {{ if $webCfg.tls }}https{{ else }}http{{ end }}
+      {{- with .Values.serviceMonitor.tlsConfig }}
+      tlsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.serviceMonitor.basicAuth }}
+      basicAuth:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       interval: {{ .Values.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.serviceMonitor.scrapeTimeout }}
       honorLabels: false

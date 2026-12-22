@@ -1,0 +1,8 @@
+config:
+  apiKey: x
+extraEnv:
+  - name: HTTPS_PROXY
+    value: http://proxy.internal:3128
+extraEnvFrom:
+  - secretRef:
+      name: extra-secrets
