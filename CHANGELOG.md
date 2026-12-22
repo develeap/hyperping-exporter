@@ -4,6 +4,62 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **OTLP push mode** for non-Prometheus backends (Honeycomb, Grafana Cloud,
+  Datadog, New Relic, Dash0, ...). With `--otlp-endpoint` set the exporter
+  pushes the same snapshot that backs `/metrics` to an OpenTelemetry
+  Collector every `--otlp-interval` (default 60s), over gRPC or HTTP. New flags
+  `--otlp-endpoint`, `--otlp-protocol` (`grpc`|`http`), `--otlp-headers`,
+  `--otlp-interval` and `--otlp-insecure`; endpoint, protocol, headers and
+  insecure fall back to the standard `OTEL_EXPORTER_OTLP_*` environment
+  variables.
+- `--disable-metrics-endpoint` flag (env `HYPERPING_DISABLE_METRICS_ENDPOINT`)
+  for push-only deployments: the Prometheus registry and HTTP listener are
+  skipped entirely. Requires `--otlp-endpoint`; startup fails without it.
+- Helm chart 1.9.0 (appVersion 1.9.0): OTLP push values and wiring
+  (`otlp.*`), `config.disableMetricsEndpoint`, a render fixture for
+  `serviceMonitor` combined with `disableMetricsEndpoint=true`, and probe
+  strategy guidance for push-only mode. The chart is unreleased until the
+  `chart-v1.9.0` tag is pushed.
+- **Grafana SRE dashboard** (`deploy/grafana/dashboards/sre-mcp.json`, uid `hyperping-sre-mcp`) surfacing MCP-derived metrics: per-monitor response time, fleet p95, MTTA distribution, anomaly score top-N, the `hyperping:fleet:anomalies_high` recording rule, and the `hyperping_alerts` snapshot. Closes the visibility gap left after v1.4.0 added MCP-derived alerts (`HyperpingMonitorAnomalyHigh`, `HyperpingMonitorMTTAHigh`) without panels for the underlying metrics. Requires `--mcp-url`.
+- CI now runs `goreleaser check` and a snapshot build on every pull request
+  (`Release dry-run`) and lints the workflows with actionlint, so release
+  breakage surfaces before a tag is pushed.
+- `hyperping_tier_ttl_seconds{tier}` gauge with each active tier's effective
+  refresh interval. `HyperpingDataStale` alerts at 2x that value per tier.
+
+### Changed
+
+- `hyperping_cache_ttl_seconds` reports the effective hot TTL in tiered mode.
+- The Hyperping API client now comes from the official module
+  `github.com/hyperping/hyperping-go` v0.11.0 (was
+  `github.com/develeap/hyperping-go` v0.7.1). The develeap module is
+  deprecated in favour of it. Only the import path changed; no metric,
+  flag or behaviour changes.
+- Dependency updates: `otlpmetricgrpc` and `otlpmetrichttp` v1.48.0,
+  `prometheus/client_golang` v1.25.0, `prometheus/client_model` v0.6.3,
+  `prometheus/exporter-toolkit` v0.21.0, `testify` v1.12.1, plus refreshed
+  indirect modules (`x/time`, `genproto`, `grpc-gateway`, ...).
+- Go toolchain bumped to 1.26.12 and `golang.org/x/net` to v0.65.0 to clear
+  `govulncheck` findings (net/http and crypto/x509 stdlib fixes).
+- The `distroless/static:nonroot` base image digest was refreshed, and the
+  `Dockerfile` is now a single file shared by local builds and goreleaser.
+- CI and release workflow action refreshes: `actions/checkout` v7,
+  `actions/setup-go` v7, `actions/setup-python` v6.3.0, `azure/setup-helm`
+  v5.0.1, `goreleaser/goreleaser-action` v7.3.0, `docker/setup-buildx-action`
+  v4.4.1, `helm/kind-action` v1.15.2.
+- `release.yml` takes the Docker Hub image from the `DOCKER_IMAGE`
+  repository variable and falls back to
+  `khaledsalhabdeveleap/hyperping-exporter` when it is unset. Tagged releases
+  now also refuse to run unless the tag commit is reachable from `main`.
+- CI runs on every pull request (the `paths-ignore` filter is gone, so the
+  required checks also report on docs-only and Helm-only changes), the
+  required `Docker build` check is now the job's own check run instead of a
+  commit status (works on fork PRs), `make govulncheck` uses the same
+  govulncheck version as CI (v1.3.0), and the kubeconform download in the
+  Helm workflows is verified against a pinned SHA-256.
+
 ### Fixed
 
 - Tiered mode: `hyperping_scrape_success` now reflects the latest HOT
@@ -16,26 +72,13 @@ All notable changes to this project will be documented in this file.
 - `HyperpingDataStale` now fires for the warm and cold tiers (previously
   its join silently dropped them) and no longer errors when several
   exporters share a `project` label.
+- OTLP push emitted `hyperping_monitor_sla_ratio` in the 0-100 range because
+  the Hyperping API reports SLA as a percentage. The bridge now divides by
+  100 so the value is a true ratio in [0, 1], matching `/metrics`.
+- Helm: `--disable-metrics-endpoint` is rendered through the chart's `arg`
+  helper (`--disable-metrics-endpoint=<value>`), consistent with the other
+  boolean flags.
 
-### Added
-
-- `hyperping_tier_ttl_seconds{tier}` gauge with each active tier's effective
-  refresh interval. `HyperpingDataStale` alerts at 2x that value per tier.
-
-### Changed
-
-- `hyperping_cache_ttl_seconds` reports the effective hot TTL in tiered mode.
-
-### Changed
-
-- The Hyperping API client now comes from the official module
-  `github.com/hyperping/hyperping-go` v0.11.0 (was
-  `github.com/develeap/hyperping-go` v0.7.1). The develeap module is
-  deprecated in favour of it. Only the import path changed; no metric,
-  flag or behaviour changes.
-- Dependency updates: `otlpmetricgrpc` v1.48.0 (now matching `otlpmetrichttp`
-  and the rest of OpenTelemetry), `prometheus/exporter-toolkit` v0.21.0, plus
-  refreshed indirect modules (`x/time`, `genproto`, `grpc-gateway`, ...).
 
 ## [1.8.2]
 
@@ -215,11 +258,20 @@ All notable changes to this project will be documented in this file.
   response types (`MttaReport` -> `MonitorMttaResponse`, etc).
 - Chart bumped to 1.8.0; appVersion 1.8.0 (binary image tag follows).
 
-## [Unreleased]
+## [1.7.1] - 2026-06-07
+
+### Fixed
+
+- Bump `github.com/develeap/hyperping-go` v0.6.2 -> v0.6.3. v0.6.2 had a critical HTTP/2 ALPN regression that broke all HTTPS API calls to non-localhost servers (manifested as `Unsolicited response received on idle HTTP channel` errors with `\x00\x00\x12\x04` byte patterns, HTTP/2 SETTINGS frames being misread by Go's HTTP/1 parser). Affects both REST and MCP paths. Upstream fix: https://github.com/develeap/hyperping-go/pull/37.
+
+### Security
+
+- Bump Go toolchain `1.26.3` -> `1.26.4`. Resolves two newly-disclosed stdlib CVEs: `GO-2026-5039` (arbitrary inputs unescaped in `net/textproto` errors; reached via the MCP transport's MIME header parsing) and `GO-2026-5037` (`CVE-2026-42504`, inefficient candidate hostname parsing in `crypto/x509`; reached via TLS hostname verification). Both fixed in stdlib 1.26.4.
+
+## [1.7.0] - 2026-06-02
 
 ### Added
 
-- **Grafana SRE dashboard** (`deploy/grafana/dashboards/sre-mcp.json`, uid `hyperping-sre-mcp`) surfacing MCP-derived metrics: per-monitor response time, fleet p95, MTTA distribution, anomaly score top-N, the `hyperping:fleet:anomalies_high` recording rule, and the `hyperping_alerts` snapshot. Closes the visibility gap left after v1.4.0 added MCP-derived alerts (`HyperpingMonitorAnomalyHigh`, `HyperpingMonitorMTTAHigh`) without panels for the underlying metrics. Requires `--mcp-url`.
 - Per-project cache tier overrides. Each entry in the projects file
   accepts an optional `cache:` block that overrides any subset of the
   global tiered-mode knobs for that project only: `hotTTL`, `warmTTL`,
@@ -311,14 +363,6 @@ All notable changes to this project will be documented in this file.
   explicit project id (e.g. `hyp_core`), NOT `All` or `.*`; the
   latter silently includes drill or staging series in headline
   numbers and is a common silent-regression source.
-
-### Fixed
-
-- Bump `github.com/develeap/hyperping-go` v0.6.2 -> v0.6.3. v0.6.2 had a critical HTTP/2 ALPN regression that broke all HTTPS API calls to non-localhost servers (manifested as `Unsolicited response received on idle HTTP channel` errors with `\x00\x00\x12\x04` byte patterns, HTTP/2 SETTINGS frames being misread by Go's HTTP/1 parser). Affects both REST and MCP paths. Upstream fix: https://github.com/develeap/hyperping-go/pull/37.
-
-### Security
-
-- Bump Go toolchain `1.26.3` -> `1.26.4`. Resolves two newly-disclosed stdlib CVEs: `GO-2026-5039` (arbitrary inputs unescaped in `net/textproto` errors; reached via the MCP transport's MIME header parsing) and `GO-2026-5037` (`CVE-2026-42504`, inefficient candidate hostname parsing in `crypto/x509`; reached via TLS hostname verification). Both fixed in stdlib 1.26.4.
 
 ## [1.6.0] - 2026-05-31
 

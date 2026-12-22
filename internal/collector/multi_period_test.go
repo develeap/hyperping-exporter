@@ -426,3 +426,38 @@ func TestRegistry_DefaultConfigDescSetParity(t *testing.T) {
 	assert.Equal(t, wantDescs, got,
 		"registry Desc set drift: any addition/removal/label-change to an emitted metric requires updating wantDescs + the chart CHANGELOG")
 }
+
+// hyperping_tenant_health_score is computed from 30d reports, so it is only
+// emitted when "30d" is among the configured periods. Operators narrowing
+// --periods to ["24h"] knowingly drop it (see README "Multi-period").
+func TestHealthScore_RequiresConfiguredThirtyDayPeriod(t *testing.T) {
+	newAPI := func() *mockAPI {
+		return &mockAPI{
+			monitors: []hyperping.Monitor{
+				{UUID: "mon_1", Name: "A", Protocol: "http", HTTPMethod: "GET", Status: "up"},
+			},
+			healthchecks: []hyperping.Healthcheck{},
+			reports:      []hyperping.MonitorReport{{UUID: "mon_1", Name: "A", SLA: 100.0}},
+		}
+	}
+	gather := func(t *testing.T, opts ...Option) map[string]bool {
+		t.Helper()
+		c := NewCollector(newAPI(), nil, 60*time.Second, newTestLogger(), "hyperping", opts...)
+		c.Refresh(context.Background())
+		reg := prometheus.NewRegistry()
+		require.NoError(t, reg.Register(c))
+		mfs, err := reg.Gather()
+		require.NoError(t, err)
+		got := map[string]bool{}
+		for _, mf := range mfs {
+			got[mf.GetName()] = len(mf.GetMetric()) > 0
+		}
+		return got
+	}
+
+	full := gather(t, WithPeriods([]string{"24h", "7d", "30d"}))
+	assert.True(t, full["hyperping_tenant_health_score"])
+
+	narrow := gather(t, WithPeriods([]string{"24h"}))
+	assert.False(t, narrow["hyperping_tenant_health_score"])
+}

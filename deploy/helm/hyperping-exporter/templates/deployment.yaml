@@ -82,6 +82,12 @@ spec:
             {{- if .Values.config.excludeNamePattern }}
             - {{ include "hyperping-exporter.arg" (list "--exclude-name-pattern" .Values.config.excludeNamePattern) }}
             {{- end }}
+            {{- if .Values.config.periods }}
+            {{- if .Values.config.projects }}
+            {{- fail "config.periods applies to single-key mode only; set `periods` on each config.projects entry instead" }}
+            {{- end }}
+            - {{ include "hyperping-exporter.arg" (list "--periods" (join "," .Values.config.periods)) }}
+            {{- end }}
             {{- if .Values.config.mcpUrl }}
             - {{ include "hyperping-exporter.arg" (list "--mcp-url" .Values.config.mcpUrl) }}
             {{- end }}
