@@ -47,7 +47,7 @@ The CI pipeline enforces a clean lint pass. Fix all reported issues before openi
 make govulncheck
 ```
 
-**Vulnerability scan** — `govulncheck ./...` is run as a dedicated CI job (pinned to v1.1.4); you can run it locally with `make govulncheck`. Fix any reported vulnerabilities before opening a PR.
+**Vulnerability scan** — `govulncheck ./...` is run as a dedicated CI job (pinned to v1.3.0); you can run it locally with `make govulncheck`. Fix any reported vulnerabilities before opening a PR.
 
 ## VCR Cassettes
 
@@ -85,6 +85,37 @@ git commit -S -m "feat: add SLA breach metric"
 ```
 
 If you haven't set up GPG signing, see [GitHub's guide](https://docs.github.com/en/authentication/managing-commit-signature-verification).
+
+## Releasing
+
+Releases are cut by maintainers. Both tags must point at a commit on `main`;
+`release.yml` and `chart-release.yml` refuse to publish otherwise.
+
+1. Open a PR that renames `## [Unreleased]` in `CHANGELOG.md` to
+   `## [X.Y.Z] - YYYY-MM-DD` (leaving a fresh empty `## [Unreleased]` above
+   it) and sets `version` and `appVersion` in
+   `deploy/helm/hyperping-exporter/Chart.yaml` to `X.Y.Z`. Merge it.
+2. Tag the merge commit `vX.Y.Z`. `release.yml` runs govulncheck, builds the
+   binaries and images with GoReleaser, and signs the images with cosign.
+3. Only after that succeeds, tag the same commit `chart-vX.Y.Z`.
+   `chart-release.yml` requires `Chart.yaml` `version` to equal the tag and a
+   `## [X.Y.Z]` heading to exist in `CHANGELOG.md` (its body becomes the
+   release notes). The chart's `appVersion` image must already be published,
+   which is why the app tag goes first.
+
+Every PR also runs `goreleaser check` and a snapshot build (`Release dry-run`),
+so config errors surface before tagging. To dry-run locally:
+`make release-dry-run`.
+
+The Docker Hub image defaults to `khaledsalhabdeveleap/hyperping-exporter`.
+To publish elsewhere, set the `DOCKER_IMAGE` repository variable
+(Settings -> Secrets and variables -> Actions -> Variables) to the new
+`namespace/name`; the `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` secrets must
+have push rights to it. The GHCR image (`ghcr.io/develeap/hyperping-exporter`)
+is fixed in `release.yml`.
+
+To check the workflows and release guards offline:
+`bash .github/scripts/release_workflow_test.sh` (and `actionlint`).
 
 ## Security Vulnerabilities
 

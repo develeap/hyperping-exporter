@@ -65,10 +65,10 @@ coverage: test
 	@echo "Coverage report: coverage.html"
 
 govulncheck:
-	go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+	go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...
 
 release-dry-run:
-	goreleaser release --snapshot --clean
+	goreleaser release --snapshot --clean --skip=docker,sbom
 
 all: fmt vet lint test build
 
