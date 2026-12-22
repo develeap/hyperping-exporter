@@ -36,7 +36,10 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        {{- if not .Values.config.disableMetricsEndpoint }}
+        {{- if and .Values.scrapeAnnotations (not .Values.config.disableMetricsEndpoint) }}
+        {{- if .Values.serviceMonitor.enabled }}
+        {{- fail "scrapeAnnotations and serviceMonitor.enabled are both on: Prometheus would scrape the Pod twice. Set scrapeAnnotations=false when using the ServiceMonitor." }}
+        {{- end }}
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.service.port | quote }}
         prometheus.io/path: {{ .Values.config.metricsPath | quote }}

@@ -1,0 +1,4 @@
+config:
+  apiKey: x
+serviceMonitor:
+  enabled: true

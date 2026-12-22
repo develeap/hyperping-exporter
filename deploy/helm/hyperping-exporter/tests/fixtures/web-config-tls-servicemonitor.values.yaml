@@ -1,0 +1,14 @@
+scrapeAnnotations: false
+config:
+  apiKey: x
+  webConfigSecret:
+    name: exporter-web-config
+    tls: true
+serviceMonitor:
+  enabled: true
+  tlsConfig:
+    ca:
+      secret:
+        name: exporter-ca
+        key: ca.crt
+    serverName: hyperping-exporter

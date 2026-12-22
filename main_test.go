@@ -756,6 +756,19 @@ func TestParseConfig_CacheTTLMustBePositive(t *testing.T) {
 	}
 }
 
+func TestParseConfig_CacheTTLMustBePositiveInTieredMode(t *testing.T) {
+	for _, v := range []string{"0", "-5s"} {
+		t.Run(v, func(t *testing.T) {
+			resetFlags(t, []string{"test", "--cache-mode=tiered", "--cache-ttl=" + v})
+			t.Setenv("HYPERPING_API_KEY", "testkey")
+			var buf bytes.Buffer
+			_, ok := parseConfigOut(&buf)
+			assert.False(t, ok)
+			assert.Contains(t, buf.String(), "--cache-ttl")
+		})
+	}
+}
+
 func TestParseConfig_TierTTLsMustBePositiveInTieredMode(t *testing.T) {
 	for _, f := range []string{"--hot-ttl", "--warm-ttl", "--cold-ttl"} {
 		t.Run(f, func(t *testing.T) {

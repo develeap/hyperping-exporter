@@ -1164,6 +1164,14 @@ func TestSanitizeURL(t *testing.T) {
 		{"fallback: strips userinfo on parse error", "http://u:p@example.com/%ZZ?q=1", "http://example.com/%ZZ"},
 		{"fallback: strips userinfo with bad port", "http://u:p@example.com:bad/x", "http://example.com:bad/x"},
 		{"fallback: at sign in path is kept", "http://example.com/%ZZ/a@b", "http://example.com/%ZZ/a@b"},
+		{"schemeless: user and password", "user:pass@host/path", "host/path"},
+		{"schemeless: user only", "token@host/path?x=1", "host/path"},
+		{"schemeless: user and password with port", "user:pass@host:8443", "host:8443"},
+		{"protocol-relative: user and password", "//user:pass@host", "//host"},
+		{"protocol-relative: with path and query", "//user:pass@host/p?q=1", "//host/p"},
+		{"schemeless: at sign in path is kept", "host/a@b", "host/a@b"},
+		{"schemeless: at sign in query is dropped with query", "host/a?e=u@x", "host/a"},
+		{"schemeless: no userinfo", "host:8443/path", "host:8443/path"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
