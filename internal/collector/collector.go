@@ -1611,22 +1611,66 @@ func trimAtQueryOrFragment(raw string) string {
 	return raw
 }
 
-// stripUserinfo removes a "user[:pass]@" prefix from the authority of a
-// scheme://authority/path, //authority/path or schemeless authority/path
-// string. An '@' that appears after the authority (in the path) is left alone.
+// reURLPrefix matches a leading "scheme://" or the malformed single-slash
+// "scheme:/" form. The scheme must match [A-Za-z][A-Za-z0-9+.-]*, so a "://"
+// that appears later in the string (inside userinfo) is never a separator.
+var reURLPrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*(?:://|:/)`)
+
+// stripUserinfo removes a "user[:pass]@" prefix from scheme://authority/path,
+// scheme:/authority/path (malformed single slash, the single slash is
+// preserved), //authority/path or schemeless authority/path strings.
+//
+// Rule: after an optional prefix (reURLPrefix or "//"), the text before the
+// first '/' is the authority. If it contains '@', everything up to its last
+// '@' is dropped. Otherwise, the userinfo may itself contain an unencoded '/'
+// or "://". That is assumed when the authority is not a bracketed IPv6 host,
+// contains ':' and the part after the first ':' is not purely a port (digits).
+// Everything up to the last '@' of the whole remainder is then dropped.
+//
+// Trade-offs: a path '@' after a userinfo-shaped authority (for example
+// "user:p/ss@host/a@b" or "http://x:y/a@b") is treated as userinfo, because
+// leaking a credential is worse than over-stripping a label. A password made
+// only of digits before its '/' ("u:123/x@h") looks like host:port and is not
+// recognised. "https://example.com/a@b", "host/a@b" and "host:443/a@b" are
+// kept. Email-like values ("a@b.com", "mailto:a@b.com") look like userinfo and
+// are reduced to the part after the last '@'.
 func stripUserinfo(raw string) string {
 	prefix, rest := "", raw
-	if scheme, after, found := strings.Cut(raw, "://"); found && !strings.Contains(scheme, "/") {
-		prefix, rest = scheme+"://", after
+	if loc := reURLPrefix.FindString(raw); loc != "" {
+		prefix, rest = loc, raw[len(loc):]
 	} else if strings.HasPrefix(raw, "//") {
 		prefix, rest = "//", raw[2:]
 	}
 	authority, _, _ := strings.Cut(rest, "/")
-	at := strings.LastIndex(authority, "@")
-	if at == -1 {
+	if at := strings.LastIndex(authority, "@"); at != -1 {
+		return prefix + rest[at+1:]
+	}
+	if !userinfoMayContainSlash(authority) {
 		return raw
 	}
-	return prefix + rest[at+1:]
+	if at := strings.LastIndex(rest, "@"); at != -1 {
+		return prefix + rest[at+1:]
+	}
+	return raw
+}
+
+// userinfoMayContainSlash reports whether an authority that has no '@' before
+// the first '/' looks like "user:password..." rather than "host" or
+// "host:port" (see stripUserinfo).
+func userinfoMayContainSlash(authority string) bool {
+	if strings.HasPrefix(authority, "[") {
+		return false
+	}
+	_, port, found := strings.Cut(authority, ":")
+	if !found {
+		return false
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return true
+		}
+	}
+	return false
 }
 
 // maxLabelValueBytes caps every monitor-name-derived label value so a

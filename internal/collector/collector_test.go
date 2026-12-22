@@ -1172,11 +1172,65 @@ func TestSanitizeURL(t *testing.T) {
 		{"schemeless: at sign in path is kept", "host/a@b", "host/a@b"},
 		{"schemeless: at sign in query is dropped with query", "host/a?e=u@x", "host/a"},
 		{"schemeless: no userinfo", "host:8443/path", "host:8443/path"},
+		// Malformed inputs that used to leak credentials.
+		{"leak: :// inside userinfo", "user:a://b@host/path", "host/path"},
+		{"leak: slash in password", "user:p/ss@host/path", "host/path"},
+		{"leak: single slash after scheme", "http:/u:p@host/x", "http:/host/x"},
+		{"leak: slash in password with scheme", "http://u:p/ss@host/x", "http://host/x"},
+		{"leak: :// in password with scheme", "http://u:a://b@host/x", "http://host/x"},
+		// Valid or ambiguous inputs that must not be mangled.
+		{"keep: at sign in path", "https://example.com/a@b", "https://example.com/a@b"},
+		{"keep: ipv6", "http://[::1]:8080/x", "http://[::1]:8080/x"},
+		{"keep: ipv6 with at sign in path", "http://[::1]:8080/a@b", "http://[::1]:8080/a@b"},
+		{"strip: ipv6 with userinfo", "http://u:p@[::1]:8080/x", "http://[::1]:8080/x"},
+		{"keep: host and port only", "host:443", "host:443"},
+		{"keep: host port with at sign in path", "host:443/a@b", "host:443/a@b"},
+		{"strip: tcp with userinfo", "tcp://u:p@host:5432", "tcp://host:5432"},
+		{"strip: mailto local part", "mailto:a@b.com", "b.com"},
+		{"strip: email-like", "a@b.com", "b.com"},
+		{"strip: empty userinfo", "@host", "host"},
+		{"keep: empty string", "", ""},
+		{"keep: no at sign", "just-a-name", "just-a-name"},
+		{"keep: single slash no userinfo", "http:/host/x", "http:/host/x"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.expected, sanitizeURL(tt.input))
 		})
+	}
+}
+
+// TestSanitizeURL_NeverLeaksSecret generates userinfo secrets (including '/',
+// ':', '@' and "://") across scheme shapes and asserts that neither the user
+// nor the password appears in the output, and that the cap holds. Passwords
+// contain a non-digit so they cannot be confused with a port (see stripUserinfo).
+func TestSanitizeURL_NeverLeaksSecret(t *testing.T) {
+	prefixes := []string{"", "//", "http://", "https://", "tcp://", "http:/", "svc+x.y://"}
+	users := []string{"user", "tok3n", "a.b-c_d"}
+	passes := []string{"", "pw", "p/ss", "p:ss", "p@ss", "a://b", "x/y/z", "9a/9", "S3cr3t!/:@//"}
+	hosts := []string{"host", "host:8443", "[::1]:8080", "example.com"}
+	paths := []string{"", "/", "/p", "/a/b"}
+	for _, pre := range prefixes {
+		for _, u := range users {
+			for _, pw := range passes {
+				for _, h := range hosts {
+					for _, p := range paths {
+						secret := u
+						if pw != "" {
+							secret = u + ":" + pw
+						}
+						in := pre + secret + "@" + h + p
+						got := sanitizeURL(in)
+						assert.NotContains(t, got, secret, "input %q", in)
+						assert.NotContains(t, got, u+":", "input %q", in)
+						if pw != "" {
+							assert.NotContains(t, got, pw, "input %q", in)
+						}
+						assert.LessOrEqual(t, len(got), maxLabelValueBytes)
+					}
+				}
+			}
+		}
 	}
 }
 
