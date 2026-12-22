@@ -8,6 +8,7 @@ import (
 	"errors"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -196,4 +197,126 @@ func TestCollect_ScrapeSuccessZeroOnHotFailureTiered(t *testing.T) {
 hyperping_scrape_success{project="default"} 0
 `
 	require.NoError(t, testutil.CollectAndCompare(c, strings.NewReader(expected), "hyperping_scrape_success"))
+}
+
+func TestTieredRefresher_NeverSucceededTierAgeCountsFromStart(t *testing.T) {
+	tr := newTieredRefresherForTest(&mockAPI{})
+	tr.startedAt = time.Now().Add(-10 * time.Minute)
+	tr.coldDisabled = true
+
+	ages := tr.buildCollectorSnapshot().dataAges
+	assert.GreaterOrEqual(t, ages["hot"], 590.0, "hot never succeeded: age runs from process start")
+	assert.GreaterOrEqual(t, ages["warm"], 590.0, "warm never succeeded: age runs from process start")
+	assert.NotContains(t, ages, "cold", "a disabled tier must not emit an age series")
+}
+
+func TestTieredRefresher_AgeSwitchesToLastSuccessOnceTierSucceeds(t *testing.T) {
+	api := &mockAPI{monitors: []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "up"}}}
+	tr := newTieredRefresherForTest(api)
+	tr.startedAt = time.Now().Add(-10 * time.Minute)
+	tr.refreshHot(context.Background())
+	tr.refreshWarm(context.Background())
+
+	ages := tr.buildCollectorSnapshot().dataAges
+	assert.Less(t, ages["hot"], 5.0)
+	assert.Less(t, ages["warm"], 5.0)
+	assert.GreaterOrEqual(t, ages["cold"], 590.0, "cold has still never succeeded")
+}
+
+func TestTieredRefresher_OutageRetentionIsBounded(t *testing.T) {
+	api := &mockAPI{
+		monitors: []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "down"}},
+		outages:  []hyperping.Outage{{UUID: "out_1", Monitor: hyperping.MonitorReference{UUID: "mon_1"}}},
+	}
+	tr := newTieredRefresherForTest(api)
+	tr.refreshHot(context.Background())
+
+	api.outagesErr = errors.New("outages down")
+	for i := 0; i < maxOutageRetentionTicks; i++ {
+		tr.refreshHot(context.Background())
+		snap := tr.buildCollectorSnapshot()
+		require.Len(t, snap.outageIndex, 1, "failure %d is within the retention window", i+1)
+		require.True(t, snap.scrapeOK)
+	}
+
+	tr.refreshHot(context.Background())
+	snap := tr.buildCollectorSnapshot()
+	assert.Empty(t, snap.outageIndex, "outage state past the retention bound is unknown and must be dropped")
+	assert.False(t, snap.scrapeOK, "dropping unknown outage state must surface as scrape_success=0")
+	assert.Len(t, snap.monitors, 1, "the rest of the hot snapshot keeps publishing")
+
+	api.outagesErr = nil
+	tr.refreshHot(context.Background())
+	snap = tr.buildCollectorSnapshot()
+	assert.Len(t, snap.outageIndex, 1, "recovery restores the outage set")
+	assert.True(t, snap.scrapeOK)
+}
+
+func TestTieredRefresher_OutageRetentionResetsOnSuccess(t *testing.T) {
+	api := &mockAPI{
+		monitors: []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "down"}},
+		outages:  []hyperping.Outage{{UUID: "out_1", Monitor: hyperping.MonitorReference{UUID: "mon_1"}}},
+	}
+	tr := newTieredRefresherForTest(api)
+	for round := 0; round < 3; round++ {
+		api.outagesErr = nil
+		tr.refreshHot(context.Background())
+		api.outagesErr = errors.New("outages down")
+		for i := 0; i < maxOutageRetentionTicks; i++ {
+			tr.refreshHot(context.Background())
+		}
+		require.Len(t, tr.buildCollectorSnapshot().outageIndex, 1, "round %d: a success in between resets the budget", round)
+	}
+}
+
+func tieredRateLimitedThenOK(failFirst int32, calls *atomic.Int32) *funcMCPTransport {
+	return &funcMCPTransport{call: func(_ context.Context, tool string, _ map[string]any) (any, error) {
+		if tool == "get_monitor_response_time" {
+			if calls.Add(1) <= failFirst {
+				return nil, hyperping.NewRateLimitError(0)
+			}
+			return map[string]any{"avgResponseTime": 0.25}, nil
+		}
+		return nil, nil
+	}}
+}
+
+func TestFetchMcpDataForTier_RetriesOn429(t *testing.T) {
+	var calls atomic.Int32
+	tr := newTieredRefresherForTest(&mockAPI{})
+	tr.mcp = hyperping.NewMCPClient(tieredRateLimitedThenOK(2, &calls))
+	tr.mcpBackoffBase = time.Millisecond
+
+	res, err := tr.fetchMcpDataForTier(context.Background(), []hyperping.Monitor{{UUID: "mon_1"}}, "warm")
+	require.NoError(t, err)
+	assert.Equal(t, int32(3), calls.Load())
+	assert.InDelta(t, 0.25, res.responseTime["mon_1"], 1e-9)
+	assert.False(t, res.partial)
+}
+
+func TestFetchMcpDataForTier_429BackoffIsBounded(t *testing.T) {
+	var calls atomic.Int32
+	tr := newTieredRefresherForTest(&mockAPI{})
+	tr.mcp = hyperping.NewMCPClient(tieredRateLimitedThenOK(1<<30, &calls))
+	tr.mcpBackoffBase = time.Millisecond
+
+	res, err := tr.fetchMcpDataForTier(context.Background(), []hyperping.Monitor{{UUID: "mon_1"}}, "warm")
+	require.NoError(t, err)
+	assert.Equal(t, int32(mcpMaxAttempts), calls.Load(), "retries must stop after the attempt cap")
+	assert.NotContains(t, res.responseTime, "mon_1")
+	assert.True(t, res.partial)
+}
+
+func TestFetchMcpDataForTier_429BackoffAbortsOnContext(t *testing.T) {
+	var calls atomic.Int32
+	tr := newTieredRefresherForTest(&mockAPI{})
+	tr.mcp = hyperping.NewMCPClient(tieredRateLimitedThenOK(1<<30, &calls))
+	tr.mcpBackoffBase = time.Hour // would hang if the sleep ignored ctx
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := tr.fetchMcpDataForTier(ctx, []hyperping.Monitor{{UUID: "mon_1"}}, "warm")
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 3*time.Second)
 }

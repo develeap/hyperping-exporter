@@ -237,6 +237,45 @@ tests:
                 The hyperping-exporter hot-tier cache has not been refreshed in 1h 23m 20s.
                 The exporter may be stalled. Restart if the issue persists.
 
+  - name: DataStale fires for a warm tier that never succeeded (age counts from start)
+    interval: 1m
+    input_series:
+      # The exporter reports process uptime as the age until the first success.
+      - series: 'hyperping_data_age_seconds{tier="warm",period="24h",project="p1"}'
+        values: '0+60x20'
+      - series: 'hyperping_tier_ttl_seconds{tier="warm",project="p1"}'
+        values: '300x20'
+    alert_rule_test:
+      # age passes 2x300s at 10m; alert needs 2m more.
+      - eval_time: 11m
+        alertname: HyperpingDataStale
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: HyperpingDataStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              tier: warm
+              period: 24h
+              project: p1
+            exp_annotations:
+              summary: "Hyperping warm-tier data is stale (13m 0s old)"
+              description: >-
+                The hyperping-exporter warm-tier cache has not been refreshed in 13m 0s.
+                The exporter may be stalled. Restart if the issue persists.
+
+  - name: DataStale does not fire for a healthy warm tier
+    interval: 1m
+    input_series:
+      - series: 'hyperping_data_age_seconds{tier="warm",period="24h",project="p1"}'
+        values: '120x20'
+      - series: 'hyperping_tier_ttl_seconds{tier="warm",project="p1"}'
+        values: '300x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HyperpingDataStale
+        exp_alerts: []
+
   - name: DataStale does not fire for fresh hot tier data
     interval: 1m
     input_series:

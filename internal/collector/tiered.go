@@ -47,6 +47,19 @@ type tieredRefresher struct {
 	warmDisabled bool
 	coldDisabled bool
 
+	// startedAt anchors the data age of a tier that has never succeeded, so
+	// hyperping_data_age_seconds (and HyperpingDataStale) still covers a
+	// tier failing from boot. Zero (test literals) disables that fallback.
+	startedAt time.Time
+
+	// mcpBackoffBase is the base 429 backoff delay shared with the legacy
+	// path via callMcpWithBackoff; zero means the default.
+	mcpBackoffBase time.Duration
+
+	// outageFailStreak counts consecutive refreshHot ticks whose ListOutages
+	// failed; guarded by hotMu. See maxOutageRetentionTicks.
+	outageFailStreak int
+
 	// periods is the per-collector list of configured SLA report windows.
 	// The cold-tier refresh uses this to decide which long-window reports
 	// to fetch and which per-period MTTA/MTTR calls to make. The warm
@@ -64,9 +77,7 @@ type tieredRefresher struct {
 	// and COLD lag is expected during the post-boot cold-start window.
 	hotReady atomic.Bool
 
-	// Last-success unix-seconds per tier. Reserved for a future
-	// hyperping_data_age_seconds{tier=...} expansion (Q5 in the design
-	// doc). Not currently emitted; populated as a no-overhead first step.
+	// Last-success unix-seconds per tier.
 	hotLastSuccess  atomic.Int64
 	warmLastSuccess atomic.Int64
 	coldLastSuccess atomic.Int64
@@ -86,6 +97,12 @@ type tieredRefresher struct {
 	warmMu sync.Mutex
 	coldMu sync.Mutex
 }
+
+// maxOutageRetentionTicks bounds how many consecutive hot ticks (hence
+// hot TTLs) a failing ListOutages may keep serving the previous outage set.
+// 5 rides out a few minutes of API trouble at the default 60s hot TTL
+// without letting hyperping_outage_active stay frozen for long.
+const maxOutageRetentionTicks = 5
 
 // start launches one goroutine per enabled tier and blocks until ctx is
 // cancelled. HOT runs an eager initial refresh in-band (so /readyz can flip
@@ -204,6 +221,8 @@ func newTieredRefresher(c *Collector, hotTTL, warmTTL, coldTTL time.Duration) *t
 		warmTTL:        warmTTL,
 		coldTTL:        coldTTL,
 		periods:        c.periods,
+		startedAt:      time.Now(),
+		mcpBackoffBase: c.mcpBackoffBase,
 		// Default *Disabled to zero (i.e. all tiers enabled). NewCollector
 		// flips warm/cold *Disabled to true only when the Collector's
 		// WithTierEnable option set the corresponding *Enabled flag to
@@ -274,12 +293,30 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 	// empty set would report hyperping_outage_active=0 and resolve live
 	// alerts on an API blip, which is worse than serving a one-tick-old
 	// outage list (legacy mode retains stale data the same way).
+	//
+	// Retention is bounded: after maxOutageRetentionTicks consecutive
+	// failures the previous set is stale beyond trust, so it is dropped and
+	// the cycle reports scrape_success=0. Clearing alone would read as "no
+	// outages" and silently resolve alerts; the scrape failure keeps the
+	// unknown state visible (and inhibits downstream alerts per the
+	// documented Alertmanager rules).
+	outagesUnknown := false
 	if outErr != nil {
-		t.logger.Warn("hot tier list outages failed; retaining previous outage set", "tier", "hot", "error", outErr)
+		t.outageFailStreak++
 		outages = nil
-		if prev := t.hot.Load(); prev != nil {
-			outages = prev.activeOutages
+		if t.outageFailStreak > maxOutageRetentionTicks {
+			outagesUnknown = true
+			t.logger.Error("hot tier list outages keeps failing; dropping retained outage set", "tier", "hot",
+				"consecutive_failures", t.outageFailStreak, "error", outErr)
+		} else {
+			t.logger.Warn("hot tier list outages failed; retaining previous outage set", "tier", "hot",
+				"consecutive_failures", t.outageFailStreak, "error", outErr)
+			if prev := t.hot.Load(); prev != nil {
+				outages = prev.activeOutages
+			}
 		}
+	} else {
+		t.outageFailStreak = 0
 	}
 	if incErr != nil {
 		t.logger.Warn("hot tier list incidents failed", "tier", "hot", "error", incErr)
@@ -323,7 +360,7 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 	}
 	t.hot.Store(snap)
 	t.hotReady.Store(true)
-	t.hotLastFailed.Store(false)
+	t.hotLastFailed.Store(outagesUnknown)
 	t.hotLastSuccess.Store(snap.refreshedAt.Unix())
 
 	t.logger.Info("hot tier refreshed",
@@ -544,9 +581,11 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 				wg.Add(1)
 				go func(p string, uuidArg []string) {
 					defer wg.Done()
-					opCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-					defer cancel()
-					resp, err := t.mcp.GetMonitorMtta(opCtx, from, toT, uuidArg...)
+					var resp *hyperping.MonitorMttaResponse
+					err := t.callMcp(ctx, func(callCtx context.Context) (callErr error) {
+						resp, callErr = t.mcp.GetMonitorMtta(callCtx, from, toT, uuidArg...)
+						return callErr
+					})
 					if err != nil || resp == nil {
 						if err != nil {
 							t.logger.Warn("cold tier mcp mtta failed", "tier", "cold", "period", p, "error", err)
@@ -623,6 +662,10 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 		"periods", coldPeriods,
 		"reports_total", len(reportsByPeriod),
 	)
+}
+
+func (t *tieredRefresher) callMcp(ctx context.Context, call func(ctx context.Context) error) error {
+	return callMcpWithBackoff(ctx, t.logger, t.mcpBackoffBase, call)
 }
 
 // currentMonitorUUIDs returns the monitor UUIDs from the most recently
@@ -719,7 +762,11 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		alerts, err := t.mcp.ListRecentAlerts(ctx)
+		var alerts *hyperping.AlertHistory
+		err := t.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+			alerts, callErr = t.mcp.ListRecentAlerts(opCtx)
+			return callErr
+		})
 		if err != nil {
 			if ctx.Err() == nil {
 				failures.Add(1)
@@ -781,10 +828,12 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 					// (ctx, from, to, uuids...). Preserve WARM-tier
 					// behaviour by passing a 24h window per call.
 					{
-						opCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 						now := time.Now().UTC()
-						report, err := t.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
-						cancel()
+						var report *hyperping.MonitorResponseTimeResponse
+						err := t.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+							report, callErr = t.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
+							return callErr
+						})
 						if err == nil {
 							successes.Add(1)
 						}
@@ -817,10 +866,12 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 					// itself if it were non-zero. This mirrors the cold-tier
 					// semantic at tiered.go:523-526.
 					{
-						opCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 						now := time.Now().UTC()
-						report, err := t.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
-						cancel()
+						var report *hyperping.MonitorMttaResponse
+						err := t.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+							report, callErr = t.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
+							return callErr
+						})
 						if err == nil {
 							successes.Add(1)
 						}
@@ -847,9 +898,11 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 
 					// Anomalies.
 					{
-						opCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-						anomalies, err := t.mcp.GetMonitorAnomalies(opCtx, uuid)
-						cancel()
+						var anomalies []hyperping.MonitorAnomaly
+						err := t.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+							anomalies, callErr = t.mcp.GetMonitorAnomalies(opCtx, uuid)
+							return callErr
+						})
 						if err == nil {
 							successes.Add(1)
 							maxScore := 0.0
