@@ -199,5 +199,20 @@ func (t *tieredRefresher) buildCollectorSnapshot() collectorSnapshot {
 		}
 	}
 
+	// A tier that has never succeeded has no refreshedAt to age from; age it
+	// from process start so HyperpingDataStale covers a tier failing from
+	// boot. Disabled tiers stay absent.
+	if !t.startedAt.IsZero() {
+		sinceStart := time.Since(t.startedAt).Seconds()
+		for _, tier := range []struct {
+			name     string
+			disabled bool
+		}{{"hot", t.hotDisabled}, {"warm", t.warmDisabled}, {"cold", t.coldDisabled}} {
+			if _, ok := snap.dataAges[tier.name]; !ok && !tier.disabled {
+				snap.dataAges[tier.name] = sinceStart
+			}
+		}
+	}
+
 	return snap
 }

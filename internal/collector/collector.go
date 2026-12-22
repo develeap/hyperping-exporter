@@ -666,7 +666,12 @@ const (
 // Other errors, and the final rate-limit error, are returned as-is. The
 // backoff sleep ends as soon as ctx does.
 func (c *Collector) callMcp(ctx context.Context, call func(ctx context.Context) error) error {
-	base := c.mcpBackoffBase
+	return callMcpWithBackoff(ctx, c.logger, c.mcpBackoffBase, call)
+}
+
+// callMcpWithBackoff is the shared implementation behind Collector.callMcp
+// and the tiered refresher's MCP calls.
+func callMcpWithBackoff(ctx context.Context, logger *slog.Logger, base time.Duration, call func(ctx context.Context) error) error {
 	if base <= 0 {
 		base = defaultMcpBackoff
 	}
@@ -684,7 +689,7 @@ func (c *Collector) callMcp(ctx context.Context, call func(ctx context.Context) 
 			delay = min(max(delay, time.Duration(apiErr.RetryAfter)*time.Second), mcpMaxBackoff)
 		}
 		delay = delay/2 + rand.N(delay/2+1) //nolint:gosec // G404: backoff jitter is not security-sensitive
-		c.logger.Debug("MCP rate limited; backing off", "attempt", attempt, "delay", delay)
+		logger.Debug("MCP rate limited; backing off", "attempt", attempt, "delay", delay)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():

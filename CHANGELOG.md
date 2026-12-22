@@ -65,6 +65,13 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - `sanitizeURL` strips userinfo from schemeless (`user:pass@host/path`) and protocol-relative (`//user:pass@host`) monitor URLs.
+- Tiered mode: an enabled tier that has never succeeded now emits
+  `hyperping_data_age_seconds` counting from process start, so
+  `HyperpingDataStale` fires for a warm/cold tier failing from boot.
+- Tiered mode: a failing `ListOutages` keeps the previous outage set for at
+  most 5 consecutive hot ticks; after that the set is dropped and
+  `hyperping_scrape_success` is 0 until it recovers.
+- Tiered mode: MCP calls (warm and cold) now back off on 429 like legacy mode.
 - Tiered mode: `hyperping_scrape_success` now reflects the latest HOT
   refresh attempt (it stayed 1 while a stale snapshot was served).
 - Tiered mode: a total WARM failure (reports, maintenance and every MCP
