@@ -453,7 +453,7 @@ that treated MTTA series as always-present should switch to
 | `hyperping_healthchecks` | Gauge | Total healthchecks discovered. | |
 | `hyperping_scrape_success` | Gauge | 1 if last API scrape succeeded. | |
 | `hyperping_scrape_duration_seconds` | Gauge | Duration of last scrape. | |
-| `hyperping_data_age_seconds` | Gauge | Seconds since last successful scrape. | |
+| `hyperping_data_age_seconds` | Gauge | Seconds since last successful refresh of the tier; for a tier that has never succeeded, seconds since exporter start. | `tier`, `period` |
 | `hyperping_cache_ttl_seconds` | Gauge | Hot refresh interval: `--cache-ttl` in legacy mode, the effective hot TTL in tiered mode. | |
 | `hyperping_tier_ttl_seconds` | Gauge | Effective refresh interval of each active cache tier. Used by `HyperpingDataStale` for self-configuring per-tier thresholds. | `tier` |
 
@@ -527,7 +527,7 @@ Pre-configured rules in `deploy/prometheus/alerts.yml`:
 | `HyperpingMonitorAnomalyHigh` | warning | MCP anomaly score > 0.8 for > 15 min (requires `--mcp-url`) |
 | `HyperpingMonitorMTTAHigh` | warning | MCP MTTA > 10 min for 1 hr (requires `--mcp-url`) |
 | `HyperpingExporterScrapeFailure` | warning | API unreachable for > 5 min |
-| `HyperpingDataStale` | warning | Any tier's data age > 2× that tier's `hyperping_tier_ttl_seconds` (so it follows `--hot-ttl` / `--warm-ttl` / `--cold-ttl` and per-project overrides). A tier that has never refreshed emits no age series and is not covered |
+| `HyperpingDataStale` | warning | Any tier's data age > 2× that tier's `hyperping_tier_ttl_seconds` (so it follows `--hot-ttl` / `--warm-ttl` / `--cold-ttl` and per-project overrides). A tier that has never refreshed ages from exporter start, so it is covered too |
 
 ---
 

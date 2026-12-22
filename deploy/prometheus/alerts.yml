@@ -273,9 +273,9 @@ groups:
       # single-project deployment) must not collide into a
       # many-to-many match error, which would silently disable the rule.
       #
-      # A tier that has never completed a refresh emits no data_age series,
-      # so it is not covered here; use HyperpingExporterScrapeFailure and
-      # readiness probes for startup failures.
+      # A tier that has never completed a refresh reports its age from
+      # process start, so a warm/cold tier failing from boot trips this alert
+      # after 2x its TTL like any other stale tier.
       - alert: HyperpingDataStale
         expr: |
           hyperping_data_age_seconds
