@@ -35,8 +35,8 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Push-only mode (`--disable-metrics-endpoint`) now exports over OTLP the API-client and MCP internal metrics, `build_info`, `project_ready` and `exporter_tier_disabled`, with the same names and labels as `/metrics`. `process_*` and `go_*` are intentionally not exported. A Prometheus gather error is reported through the OTel error handler and no longer stops the OTLP export.
 - Chart: `scrapeAnnotations` (default `true`) controls the `prometheus.io/*` Pod annotations; `serviceMonitor.enabled` together with `scrapeAnnotations: true` now fails at render time to prevent double scraping. Set `scrapeAnnotations=false` when using the ServiceMonitor.
-- Push-only mode limitation documented: client/MCP internals, `build_info` and `project_ready` are not exported over OTLP.
 - `hyperping_cache_ttl_seconds` reports the effective hot TTL in tiered mode.
 - The Hyperping API client now comes from the official module
   `github.com/hyperping/hyperping-go` v0.11.0 (was
