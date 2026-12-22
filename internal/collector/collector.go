@@ -7,7 +7,9 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net/url"
 	"regexp"
 	"strings"
@@ -414,6 +416,7 @@ type Collector struct {
 	mcp            *hyperping.MCPClient
 	mcpMetrics     *MCPMetrics // optional; nil-safe
 	cacheTTL       time.Duration
+	mcpBackoffBase time.Duration
 	logger         *slog.Logger
 	excludePattern *regexp.Regexp
 	project        string // resolved via resolveProjectID at NewCollector time
@@ -640,6 +643,54 @@ func (c *Collector) fetchReports(ctx context.Context, now time.Time) map[string]
 	return results
 }
 
+// MCP rate-limit handling: at most mcpMaxAttempts tries per call, backing off
+// exponentially from the collector's base delay (with jitter) and never
+// sleeping longer than mcpMaxBackoff. The refresh deadline bounds the total.
+const (
+	mcpMaxAttempts    = 3
+	defaultMcpBackoff = 500 * time.Millisecond
+	mcpMaxBackoff     = 5 * time.Second
+	mcpPerCallTimeout = 8 * time.Second
+)
+
+// callMcp runs call with a per-attempt timeout, retrying with bounded
+// exponential backoff and jitter when the MCP server reports a rate limit.
+// Other errors, and the final rate-limit error, are returned as-is. The
+// backoff sleep ends as soon as ctx does.
+func (c *Collector) callMcp(ctx context.Context, call func(ctx context.Context) error) error {
+	base := c.mcpBackoffBase
+	if base <= 0 {
+		base = defaultMcpBackoff
+	}
+	for attempt := 1; ; attempt++ {
+		opCtx, cancel := context.WithTimeout(ctx, mcpPerCallTimeout)
+		err := call(opCtx)
+		cancel()
+		if err == nil || !isMcpRateLimited(err) || attempt >= mcpMaxAttempts || ctx.Err() != nil {
+			return err
+		}
+		delay := min(base<<(attempt-1), mcpMaxBackoff)
+		// A longer server-provided Retry-After wins, still within the cap.
+		var apiErr *hyperping.APIError
+		if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
+			delay = min(max(delay, time.Duration(apiErr.RetryAfter)*time.Second), mcpMaxBackoff)
+		}
+		delay = delay/2 + rand.N(delay/2+1)
+		c.logger.Debug("MCP rate limited; backing off", "attempt", attempt, "delay", delay)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
+}
+
+func isMcpRateLimited(err error) bool {
+	return hyperping.IsRateLimited(err) || isRateLimitError(err)
+}
+
 type mcpData struct {
 	responseTime map[string]float64
 	mtta         map[string]float64
@@ -698,7 +749,11 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		alerts, err := c.mcp.ListRecentAlerts(ctx)
+		var alerts *hyperping.AlertHistory
+		err := c.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+			alerts, callErr = c.mcp.ListRecentAlerts(opCtx)
+			return callErr
+		})
 		if err != nil {
 			if ctx.Err() == nil {
 				failures.Add(1)
@@ -775,10 +830,12 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 					// (ctx, from, to, uuids...). Preserve legacy behaviour by
 					// passing a 24h window centered on now and a single uuid.
 					{
-						opCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 						now := time.Now().UTC()
-						report, err := c.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
-						cancel()
+						var report *hyperping.MonitorResponseTimeResponse
+						err := c.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+							report, callErr = c.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
+							return callErr
+						})
 						if err == nil && report != nil {
 							rtVal = report.AvgResponseTime
 							rtOK = true
@@ -798,10 +855,12 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 					// decoded into zero values; this exporter therefore
 					// emitted mtta_seconds=0 for every monitor for months.
 					{
-						opCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 						now := time.Now().UTC()
-						report, err := c.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
-						cancel()
+						var report *hyperping.MonitorMttaResponse
+						err := c.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+							report, callErr = c.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
+							return callErr
+						})
 						if err == nil && report != nil {
 							mttaVal = report.Mtta
 							mttaOK = true
@@ -815,9 +874,11 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 
 					// 3. Anomalies
 					{
-						opCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-						anomalies, err := c.mcp.GetMonitorAnomalies(opCtx, uuid)
-						cancel()
+						var anomalies []hyperping.MonitorAnomaly
+						err := c.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+							anomalies, callErr = c.mcp.GetMonitorAnomalies(opCtx, uuid)
+							return callErr
+						})
 						if err == nil {
 							anomCount = len(anomalies)
 							for _, a := range anomalies {
@@ -860,7 +921,10 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 	// as a flag on the returned struct (for the log line) and as a counter
 	// increment (for /metrics). Reading failures after wg.Wait is safe; the
 	// writers have synchronized through the WaitGroup.
-	if failures.Load() > 0 {
+	// A refresh that ran into its deadline kept stale values for whatever it
+	// did not finish; count that as partial too (plain cancellation, e.g.
+	// shutdown, still is not).
+	if failures.Load() > 0 || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		res.partial = true
 		if c.mcpMetrics != nil {
 			c.mcpMetrics.PartialRefreshTotal.Inc()
@@ -871,8 +935,17 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 
 // Refresh performs a single API scrape and updates the cache.
 // Monitors and healthchecks are required; outages and reports are best-effort.
+//
+// The whole refresh is bounded by the cache TTL so a slow or hung dependency
+// cannot overlap the next tick, and the REST core data is committed as soon as
+// it is fetched: monitor up/down freshness never waits for reports or MCP.
 func (c *Collector) Refresh(ctx context.Context) {
 	start := time.Now()
+	if c.cacheTTL > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.cacheTTL)
+		defer cancel()
+	}
 
 	// REST core data fetch (monitors, healthchecks, etc.)
 	core, coreErr := c.fetchCoreData(ctx)
@@ -902,6 +975,26 @@ func (c *Collector) Refresh(ctx context.Context) {
 		core.outages = filterOutagesByMonitorUUID(core.outages, includedUUIDs)
 	}
 	core.monitors = monitors
+
+	// Phase 1: publish the REST core data now.
+	c.mu.Lock()
+	c.lastScrapeDur = time.Since(start)
+	if core.outages != nil {
+		c.outages = core.outages
+	}
+	if core.maintenance != nil {
+		c.maintenanceWindows = core.maintenance
+	}
+	if core.incidents != nil {
+		c.incidents = core.incidents
+	}
+	c.excludedCount = len(excluded)
+	c.monitors = core.monitors
+	c.healthchecks = core.healthchecks
+	c.lastScrapeOK = true
+	c.everSucceeded = true
+	c.lastSuccessTime = time.Now()
+	c.mu.Unlock()
 
 	var (
 		mcp           mcpData
@@ -937,20 +1030,8 @@ func (c *Collector) Refresh(ctx context.Context) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// Phase 2: add the slower report and MCP data.
 	c.lastScrapeDur = dur
-
-	if core.outages != nil {
-		c.outages = core.outages
-	}
-	if core.maintenance != nil {
-		c.maintenanceWindows = core.maintenance
-	}
-	if core.incidents != nil {
-		c.incidents = core.incidents
-	}
-	c.excludedCount = len(excluded)
-	c.monitors = core.monitors
-	c.healthchecks = core.healthchecks
 
 	if mcpErr == nil {
 		c.responseTimeIndex = mcp.responseTime
@@ -964,9 +1045,6 @@ func (c *Collector) Refresh(ctx context.Context) {
 	for period, reports := range reportResults {
 		c.reportsByPeriod[period] = reports
 	}
-	c.lastScrapeOK = true
-	c.everSucceeded = true
-	c.lastSuccessTime = time.Now()
 
 	// mcp_metrics is true when the top-level fetchMcpData call succeeded
 	// (no fatal error); mcp_partial is true when fetchMcpData succeeded
