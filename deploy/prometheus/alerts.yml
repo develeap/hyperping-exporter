@@ -261,17 +261,33 @@ groups:
             The hyperping-exporter has failed to scrape the Hyperping API for 5+ minutes.
             Metrics are stale. Check API key validity and network connectivity.
 
-      # Threshold is 2x the configured cache TTL, read directly from the exporter.
-      # This automatically adapts when --cache-ttl is changed; no manual threshold update needed.
+      # hyperping_data_age_seconds carries {tier, period, project} while
+      # hyperping_cache_ttl_seconds carries only {project}, so the hot-tier
+      # comparison must join explicitly on project (many-to-one).
+      #
+      # Thresholds per tier:
+      #   hot  - 2x hyperping_cache_ttl_seconds; adapts to --cache-ttl.
+      #   warm - 1800s (6x the default 5m --warm-ttl).
+      #   cold - 3600s (4x the default 15m --cold-ttl).
+      # The exporter does not expose the warm/cold TTLs, so raise the fixed
+      # warm/cold values here if you run longer --warm-ttl / --cold-ttl.
       - alert: HyperpingDataStale
-        expr: hyperping_data_age_seconds > (2 * hyperping_cache_ttl_seconds)
+        expr: |
+          (
+            hyperping_data_age_seconds{tier="hot"}
+              > on(project) group_left() (2 * hyperping_cache_ttl_seconds)
+          )
+          or
+          (hyperping_data_age_seconds{tier="warm"} > 1800)
+          or
+          (hyperping_data_age_seconds{tier="cold"} > 3600)
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "Hyperping metrics data is stale ({{ $value | humanizeDuration }} old)"
+          summary: "Hyperping {{ $labels.tier }}-tier data is stale ({{ $value | humanizeDuration }} old)"
           description: >-
-            The hyperping-exporter cache has not been refreshed in {{ $value | humanizeDuration }}.
+            The hyperping-exporter {{ $labels.tier }}-tier cache has not been refreshed in {{ $value | humanizeDuration }}.
             The exporter may be stalled. Restart if the issue persists.
 
 # Alertmanager inhibition rules (add to your alertmanager.yml):

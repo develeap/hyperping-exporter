@@ -495,7 +495,7 @@ Pre-configured rules in `deploy/prometheus/alerts.yml`:
 | `HyperpingMonitorAnomalyHigh` | warning | MCP anomaly score > 0.8 for > 15 min (requires `--mcp-url`) |
 | `HyperpingMonitorMTTAHigh` | warning | MCP MTTA > 10 min for 1 hr (requires `--mcp-url`) |
 | `HyperpingExporterScrapeFailure` | warning | API unreachable for > 5 min |
-| `HyperpingDataStale` | warning | Data age > 2× `hyperping_cache_ttl_seconds` (auto-adapts to `--cache-ttl`) |
+| `HyperpingDataStale` | warning | Hot-tier data age > 2× `hyperping_cache_ttl_seconds` (joined per project), warm-tier age > 30m, or cold-tier age > 1h |
 
 ---
 

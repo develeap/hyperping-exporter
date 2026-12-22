@@ -71,6 +71,13 @@ type tieredRefresher struct {
 	warmLastSuccess atomic.Int64
 	coldLastSuccess atomic.Int64
 
+	// hotLastFailed records whether the most recent HOT refresh attempt hit
+	// a fatal error. The previous snapshot is retained on failure, so its
+	// presence alone cannot tell whether the latest scrape worked; this
+	// feeds hyperping_scrape_success. Inverted so the zero value means
+	// "healthy" for tieredRefresher{} literals in tests.
+	hotLastFailed atomic.Bool
+
 	// Per-tier refresh mutexes serialize overlapping refreshes. Tickers
 	// should not overlap under healthy conditions, but a slow refresh can
 	// race the next tick; the mutex defends the snapshot build/store
@@ -252,19 +259,27 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 	// Fatal failures: leave the previous HOT snapshot in place and exit.
 	if monErr != nil {
 		t.logger.Error("hot tier failed: list monitors", "tier", "hot", "error", monErr)
+		t.hotLastFailed.Store(true)
 		return
 	}
 	if hcErr != nil {
 		t.logger.Error("hot tier failed: list healthchecks", "tier", "hot", "error", hcErr)
+		t.hotLastFailed.Store(true)
 		return
 	}
-	// Non-fatal: outage / incident / maintenance errors keep the rest of the
-	// snapshot. Empty out the affected slice (rather than retaining stale
-	// per-tier sub-fields) so a hot snapshot is internally consistent —
-	// "ongoing" data older than hotTTL is more misleading than absent data.
+	// Non-fatal: incident / maintenance errors keep the rest of the
+	// snapshot with the affected slice emptied.
+	//
+	// An outage-list error instead retains the previous outage set: an
+	// empty set would report hyperping_outage_active=0 and resolve live
+	// alerts on an API blip, which is worse than serving a one-tick-old
+	// outage list (legacy mode retains stale data the same way).
 	if outErr != nil {
-		t.logger.Warn("hot tier list outages failed; outage map will be empty this tick", "tier", "hot", "error", outErr)
+		t.logger.Warn("hot tier list outages failed; retaining previous outage set", "tier", "hot", "error", outErr)
 		outages = nil
+		if prev := t.hot.Load(); prev != nil {
+			outages = prev.activeOutages
+		}
 	}
 	if incErr != nil {
 		t.logger.Warn("hot tier list incidents failed", "tier", "hot", "error", incErr)
@@ -308,6 +323,7 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 	}
 	t.hot.Store(snap)
 	t.hotReady.Store(true)
+	t.hotLastFailed.Store(false)
 	t.hotLastSuccess.Store(snap.refreshedAt.Unix())
 
 	t.logger.Info("hot tier refreshed",
@@ -382,10 +398,20 @@ func (t *tieredRefresher) refreshWarm(ctx context.Context) {
 		mcp.anomalyScore = filterUUIDMap(mcp.anomalyScore, includedUUIDs)
 	}
 
-	// Surface fetch errors but keep the rest of the snapshot. The atomic
-	// store happens unconditionally — a partial WARM snapshot is more
-	// useful than no WARM snapshot at all, because the stitcher in
-	// buildCollectorSnapshot tolerates empty per-WARM fields.
+	// When every source failed there is nothing fresh to publish. Keep the
+	// previous snapshot (and its refreshedAt) so hyperping_data_age_seconds
+	// keeps growing instead of resetting to 0 on an empty snapshot. A
+	// missing MCP client contributes no data, so it counts as failed.
+	if reportErr != nil && maintErr != nil && (t.mcp == nil || mcpErr != nil) {
+		t.logger.Warn("warm tier produced no fresh data; retaining stale snapshot", "tier", "warm",
+			"reports_error", reportErr, "maintenance_error", maintErr, "mcp_error", mcpErr)
+		return
+	}
+
+	// Surface fetch errors but keep the rest of the snapshot. Otherwise a
+	// partial WARM snapshot is more useful than no WARM snapshot at all,
+	// because the stitcher in buildCollectorSnapshot tolerates empty
+	// per-WARM fields.
 	if reportErr != nil {
 		t.logger.Warn("warm tier list reports (24h) failed", "tier", "warm", "error", reportErr)
 		report24h = nil
