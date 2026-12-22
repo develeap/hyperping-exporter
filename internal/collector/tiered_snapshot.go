@@ -132,7 +132,7 @@ func (t *tieredRefresher) buildCollectorSnapshot() collectorSnapshot {
 		snap.regionDownIndex = buildRegionDownIndex(snap.outageIndex)
 		snap.openIncidentCount = countOpenIncidents(h.incidents)
 		snap.excludedCount = h.excludedCount
-		snap.scrapeOK = true
+		snap.scrapeOK = !t.hotLastFailed.Load()
 		snap.scrapeDur = h.scrapeDur
 		snap.lastSuccessTime = h.refreshedAt
 		if !h.refreshedAt.IsZero() {

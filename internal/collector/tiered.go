@@ -71,6 +71,13 @@ type tieredRefresher struct {
 	warmLastSuccess atomic.Int64
 	coldLastSuccess atomic.Int64
 
+	// hotLastFailed records whether the most recent HOT refresh attempt hit
+	// a fatal error. The previous snapshot is retained on failure, so its
+	// presence alone cannot tell whether the latest scrape worked; this
+	// feeds hyperping_scrape_success. Inverted so the zero value means
+	// "healthy" for tieredRefresher{} literals in tests.
+	hotLastFailed atomic.Bool
+
 	// Per-tier refresh mutexes serialize overlapping refreshes. Tickers
 	// should not overlap under healthy conditions, but a slow refresh can
 	// race the next tick; the mutex defends the snapshot build/store
@@ -252,19 +259,27 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 	// Fatal failures: leave the previous HOT snapshot in place and exit.
 	if monErr != nil {
 		t.logger.Error("hot tier failed: list monitors", "tier", "hot", "error", monErr)
+		t.hotLastFailed.Store(true)
 		return
 	}
 	if hcErr != nil {
 		t.logger.Error("hot tier failed: list healthchecks", "tier", "hot", "error", hcErr)
+		t.hotLastFailed.Store(true)
 		return
 	}
-	// Non-fatal: outage / incident / maintenance errors keep the rest of the
-	// snapshot. Empty out the affected slice (rather than retaining stale
-	// per-tier sub-fields) so a hot snapshot is internally consistent —
-	// "ongoing" data older than hotTTL is more misleading than absent data.
+	// Non-fatal: incident / maintenance errors keep the rest of the
+	// snapshot with the affected slice emptied.
+	//
+	// An outage-list error instead retains the previous outage set: an
+	// empty set would report hyperping_outage_active=0 and resolve live
+	// alerts on an API blip, which is worse than serving a one-tick-old
+	// outage list (legacy mode retains stale data the same way).
 	if outErr != nil {
-		t.logger.Warn("hot tier list outages failed; outage map will be empty this tick", "tier", "hot", "error", outErr)
+		t.logger.Warn("hot tier list outages failed; retaining previous outage set", "tier", "hot", "error", outErr)
 		outages = nil
+		if prev := t.hot.Load(); prev != nil {
+			outages = prev.activeOutages
+		}
 	}
 	if incErr != nil {
 		t.logger.Warn("hot tier list incidents failed", "tier", "hot", "error", incErr)
@@ -308,6 +323,7 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 	}
 	t.hot.Store(snap)
 	t.hotReady.Store(true)
+	t.hotLastFailed.Store(false)
 	t.hotLastSuccess.Store(snap.refreshedAt.Unix())
 
 	t.logger.Info("hot tier refreshed",
@@ -323,8 +339,11 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 
 // refreshWarm fetches WARM-tier endpoints in parallel: the 24h SLA report
 // for all monitors, the full maintenance list, and MCP per-monitor metrics
-// (response time, MTTA, anomalies) plus the global alert count. On a fatal
-// failure the previous WARM snapshot pointer is left intact. Per-monitor
+// (response time, MTTA, anomalies) plus the global alert count. When every
+// source fails (reports, maintenance, and every MCP call or no MCP client)
+// the previous WARM snapshot and its refreshedAt are left intact so
+// hyperping_data_age_seconds keeps growing. Any single surviving source
+// publishes a (possibly partial) snapshot. Per-monitor
 // MCP failures are non-fatal and degrade gracefully via stale-value carry
 // from the previous WARM snapshot.
 func (t *tieredRefresher) refreshWarm(ctx context.Context) {
@@ -382,10 +401,24 @@ func (t *tieredRefresher) refreshWarm(ctx context.Context) {
 		mcp.anomalyScore = filterUUIDMap(mcp.anomalyScore, includedUUIDs)
 	}
 
-	// Surface fetch errors but keep the rest of the snapshot. The atomic
-	// store happens unconditionally — a partial WARM snapshot is more
-	// useful than no WARM snapshot at all, because the stitcher in
-	// buildCollectorSnapshot tolerates empty per-WARM fields.
+	// When every source failed there is nothing fresh to publish. Keep the
+	// previous snapshot (and its refreshedAt) so hyperping_data_age_seconds
+	// keeps growing instead of resetting to 0 on an empty snapshot. A
+	// missing MCP client contributes no data, so it counts as failed.
+	// fetchMcpDataForTier never returns an error (per-call failures only
+	// mark the result partial), so MCP success is judged by whether at
+	// least one call succeeded.
+	mcpFresh := t.mcp != nil && mcp.succeeded > 0
+	if reportErr != nil && maintErr != nil && !mcpFresh {
+		t.logger.Warn("warm tier produced no fresh data; retaining stale snapshot", "tier", "warm",
+			"reports_error", reportErr, "maintenance_error", maintErr, "mcp_configured", t.mcp != nil)
+		return
+	}
+
+	// Surface fetch errors but keep the rest of the snapshot. Otherwise a
+	// partial WARM snapshot is more useful than no WARM snapshot at all,
+	// because the stitcher in buildCollectorSnapshot tolerates empty
+	// per-WARM fields.
 	if reportErr != nil {
 		t.logger.Warn("warm tier list reports (24h) failed", "tier", "warm", "error", reportErr)
 		report24h = nil
@@ -677,6 +710,9 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 		mu       sync.Mutex
 		wg       sync.WaitGroup
 		failures atomic.Int64
+		// successes counts MCP calls that returned without error, so the
+		// caller can tell a total outage from a partial one.
+		successes atomic.Int64
 	)
 
 	// Global alerts fetch.
@@ -691,6 +727,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 			t.logger.Warn("mcp list_recent_alerts failed", "tier", tier, "error", err)
 			return
 		}
+		successes.Add(1)
 		if alerts == nil {
 			return
 		}
@@ -701,6 +738,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 
 	if len(monitors) == 0 {
 		wg.Wait()
+		res.succeeded = int(successes.Load())
 		if failures.Load() > 0 {
 			res.partial = true
 			if t.mcpMetrics != nil {
@@ -747,6 +785,9 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 						now := time.Now().UTC()
 						report, err := t.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
 						cancel()
+						if err == nil {
+							successes.Add(1)
+						}
 						if err == nil && report != nil {
 							mu.Lock()
 							res.responseTime[uuid] = report.AvgResponseTime
@@ -780,6 +821,9 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 						now := time.Now().UTC()
 						report, err := t.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
 						cancel()
+						if err == nil {
+							successes.Add(1)
+						}
 						if err == nil && report != nil && len(report.Monitors) > 0 {
 							// Per-UUID call should return exactly one entry
 							// for the queried uuid; iterate defensively in
@@ -807,6 +851,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 						anomalies, err := t.mcp.GetMonitorAnomalies(opCtx, uuid)
 						cancel()
 						if err == nil {
+							successes.Add(1)
 							maxScore := 0.0
 							for _, a := range anomalies {
 								if a.Score > maxScore {
@@ -830,6 +875,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 	}
 	wg.Wait()
 
+	res.succeeded = int(successes.Load())
 	if failures.Load() > 0 {
 		res.partial = true
 		if t.mcpMetrics != nil {

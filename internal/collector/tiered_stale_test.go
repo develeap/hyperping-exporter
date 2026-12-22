@@ -1,0 +1,199 @@
+// Copyright (c) 2026 Develeap
+// SPDX-License-Identifier: MIT
+
+package collector
+
+import (
+	"context"
+	"errors"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	hyperping "github.com/hyperping/hyperping-go"
+)
+
+func TestTieredRefresher_ScrapeOKReflectsLatestHotAttempt(t *testing.T) {
+	api := &mockAPI{monitors: []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "up"}}}
+	tr := newTieredRefresherForTest(api)
+
+	tr.refreshHot(context.Background())
+	require.True(t, tr.buildCollectorSnapshot().scrapeOK, "first successful refresh")
+
+	api.monitorsErr = errors.New("api down")
+	tr.refreshHot(context.Background())
+	snap := tr.buildCollectorSnapshot()
+	assert.False(t, snap.scrapeOK, "a failed refresh must surface as scrape_success=0 even though a snapshot is retained")
+	assert.Len(t, snap.monitors, 1, "previous snapshot data keeps being served")
+
+	api.monitorsErr = nil
+	tr.refreshHot(context.Background())
+	assert.True(t, tr.buildCollectorSnapshot().scrapeOK, "recovery restores scrape_success=1")
+}
+
+func TestTieredRefresher_ScrapeOKFalseOnHealthcheckFailure(t *testing.T) {
+	api := &mockAPI{monitors: []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "up"}}}
+	tr := newTieredRefresherForTest(api)
+	tr.refreshHot(context.Background())
+
+	api.healthchecksErr = errors.New("hc down")
+	tr.refreshHot(context.Background())
+	assert.False(t, tr.buildCollectorSnapshot().scrapeOK)
+}
+
+func TestTieredRefresher_WarmTotalFailureRetainsSnapshotAndAge(t *testing.T) {
+	api := &mockAPI{monitors: []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "up"}}}
+	tr := newTieredRefresherForTest(api)
+	tr.refreshHot(context.Background())
+
+	prevAt := time.Now().Add(-10 * time.Minute)
+	prev := &warmSnapshot{totalAlerts: 5, refreshedAt: prevAt}
+	tr.warm.Store(prev)
+	tr.warmLastSuccess.Store(prevAt.Unix())
+
+	api.reportsErr = errors.New("reports down")
+	api.maintenanceErr = errors.New("maintenance down")
+	tr.refreshWarm(context.Background())
+
+	assert.Same(t, prev, tr.warm.Load(), "total warm failure must keep the previous snapshot")
+	assert.Equal(t, prevAt.Unix(), tr.warmLastSuccess.Load())
+	assert.GreaterOrEqual(t, tr.buildCollectorSnapshot().dataAges["warm"], 590.0,
+		"warm data age must keep growing, not reset to 0")
+}
+
+func TestTieredRefresher_WarmPartialFailureStillPublishes(t *testing.T) {
+	api := &mockAPI{
+		monitors:       []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "up"}},
+		reportsErr:     errors.New("reports down"),
+		maintenanceErr: nil,
+	}
+	tr := newTieredRefresherForTest(api)
+	tr.refreshHot(context.Background())
+	tr.refreshWarm(context.Background())
+	assert.NotNil(t, tr.warm.Load(), "one surviving fetch is enough to publish")
+}
+
+func TestTieredRefresher_OutageListFailureRetainsPreviousOutages(t *testing.T) {
+	api := &mockAPI{
+		monitors: []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "down"}},
+		outages:  []hyperping.Outage{{UUID: "out_1", Monitor: hyperping.MonitorReference{UUID: "mon_1"}}},
+	}
+	tr := newTieredRefresherForTest(api)
+	tr.refreshHot(context.Background())
+	require.Len(t, tr.buildCollectorSnapshot().outageIndex, 1)
+
+	api.outagesErr = errors.New("outages down")
+	tr.refreshHot(context.Background())
+	assert.Len(t, tr.buildCollectorSnapshot().outageIndex, 1,
+		"a failed ListOutages must not clear the active outage set")
+
+	api.outagesErr = nil
+	api.outages = nil
+	tr.refreshHot(context.Background())
+	assert.Empty(t, tr.buildCollectorSnapshot().outageIndex, "a successful empty list clears outages")
+}
+
+func allMCPToolsFailing() *mockMCPTransport {
+	err := errors.New("mcp down")
+	return &mockMCPTransport{errors: map[string]error{
+		"list_recent_alerts":        err,
+		"get_monitor_response_time": err,
+		"get_monitor_mtta":          err,
+		"get_monitor_anomalies":     err,
+	}}
+}
+
+func TestTieredRefresher_WarmTotalFailureWithMCPConfiguredRetainsSnapshotAndAge(t *testing.T) {
+	api := &mockAPI{monitors: []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "up"}}}
+	tr := newTieredRefresherForTest(api)
+	tr.mcp = hyperping.NewMCPClient(allMCPToolsFailing())
+	tr.refreshHot(context.Background())
+
+	prevAt := time.Now().Add(-10 * time.Minute)
+	prev := &warmSnapshot{totalAlerts: 5, refreshedAt: prevAt}
+	tr.warm.Store(prev)
+	tr.warmLastSuccess.Store(prevAt.Unix())
+
+	api.reportsErr = errors.New("reports down")
+	api.maintenanceErr = errors.New("maintenance down")
+	tr.refreshWarm(context.Background())
+
+	assert.Same(t, prev, tr.warm.Load(), "reports+maintenance+every MCP call failing must keep the previous snapshot")
+	assert.GreaterOrEqual(t, tr.buildCollectorSnapshot().dataAges["warm"], 590.0,
+		"warm data age must keep growing when MCP is configured but fully down")
+}
+
+func TestTieredRefresher_WarmPartialMCPSuccessStillPublishes(t *testing.T) {
+	api := &mockAPI{
+		monitors:       []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "up"}},
+		reportsErr:     errors.New("reports down"),
+		maintenanceErr: errors.New("maintenance down"),
+	}
+	tr := newTieredRefresherForTest(api)
+	tr.refreshHot(context.Background())
+
+	transport := allMCPToolsFailing()
+	delete(transport.errors, "list_recent_alerts")
+	transport.results = map[string]any{"list_recent_alerts": map[string]any{"totalAlerts": 7}}
+	tr.mcp = hyperping.NewMCPClient(transport)
+
+	prev := &warmSnapshot{refreshedAt: time.Now().Add(-10 * time.Minute)}
+	tr.warm.Store(prev)
+	tr.refreshWarm(context.Background())
+
+	got := tr.warm.Load()
+	require.NotSame(t, prev, got, "a surviving MCP call is enough to publish")
+	assert.Equal(t, 7, got.totalAlerts)
+}
+
+func TestCollect_TierTTLSeconds(t *testing.T) {
+	api := &mockAPI{}
+	c := NewCollector(api, nil, 60*time.Second, newTestLogger(), "hyperping",
+		WithCacheMode(CacheModeTiered),
+		WithTierTTLs(30*time.Second, 30*time.Minute, 2*time.Hour),
+		WithTierEnable(true, true, false),
+	)
+	expected := `
+# HELP hyperping_tier_ttl_seconds Effective refresh interval in seconds of each active cache tier (hot, warm, cold). Legacy mode reports a single hot tier equal to --cache-ttl. Used by HyperpingDataStale to derive per-tier staleness thresholds.
+# TYPE hyperping_tier_ttl_seconds gauge
+hyperping_tier_ttl_seconds{project="default",tier="hot"} 30
+hyperping_tier_ttl_seconds{project="default",tier="warm"} 1800
+`
+	require.NoError(t, testutil.CollectAndCompare(c, strings.NewReader(expected), "hyperping_tier_ttl_seconds"))
+
+	expectedTTL := `
+# HELP hyperping_cache_ttl_seconds Cache refresh interval in seconds (value of --cache-ttl in legacy mode, the effective hot TTL in tiered mode).
+# TYPE hyperping_cache_ttl_seconds gauge
+hyperping_cache_ttl_seconds{project="default"} 30
+`
+	require.NoError(t, testutil.CollectAndCompare(c, strings.NewReader(expectedTTL), "hyperping_cache_ttl_seconds"))
+}
+
+func TestCollect_TierTTLSecondsLegacyMode(t *testing.T) {
+	c := NewCollector(&mockAPI{}, nil, 45*time.Second, newTestLogger(), "hyperping")
+	expected := `
+# HELP hyperping_tier_ttl_seconds Effective refresh interval in seconds of each active cache tier (hot, warm, cold). Legacy mode reports a single hot tier equal to --cache-ttl. Used by HyperpingDataStale to derive per-tier staleness thresholds.
+# TYPE hyperping_tier_ttl_seconds gauge
+hyperping_tier_ttl_seconds{project="default",tier="hot"} 45
+`
+	require.NoError(t, testutil.CollectAndCompare(c, strings.NewReader(expected), "hyperping_tier_ttl_seconds"))
+}
+
+func TestCollect_ScrapeSuccessZeroOnHotFailureTiered(t *testing.T) {
+	api := &mockAPI{monitors: []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "up"}}}
+	c := NewCollector(api, nil, 60*time.Second, newTestLogger(), "hyperping",
+		WithCacheMode(CacheModeTiered))
+	c.tiered.refreshHot(context.Background())
+	api.monitorsErr = errors.New("api down")
+	c.tiered.refreshHot(context.Background())
+	expected := `
+# HELP hyperping_scrape_success Whether the last API scrape succeeded (1) or failed (0).
+# TYPE hyperping_scrape_success gauge
+hyperping_scrape_success{project="default"} 0
+`
+	require.NoError(t, testutil.CollectAndCompare(c, strings.NewReader(expected), "hyperping_scrape_success"))
+}

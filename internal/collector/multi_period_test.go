@@ -12,8 +12,8 @@ import (
 
 	hyperping "github.com/hyperping/hyperping-go"
 	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -384,7 +384,7 @@ func TestRegistry_DefaultConfigDescSetParity(t *testing.T) {
 	// constitutes a documented metric-surface change).
 	wantDescs := []string{
 		`Desc{fqName: "hyperping_alerts", help: "Snapshot count of alerts in history.", unit: "", constLabels: {project="default"}, variableLabels: {}}`,
-		`Desc{fqName: "hyperping_cache_ttl_seconds", help: "Cache refresh interval in seconds (value of --cache-ttl).", unit: "", constLabels: {project="default"}, variableLabels: {}}`,
+		`Desc{fqName: "hyperping_cache_ttl_seconds", help: "Cache refresh interval in seconds (value of --cache-ttl in legacy mode, the effective hot TTL in tiered mode).", unit: "", constLabels: {project="default"}, variableLabels: {}}`,
 		`Desc{fqName: "hyperping_data_age_seconds", help: "Seconds elapsed since the last successful API cache refresh, labelled by tier and period. In legacy mode and tiered-mode hot tier (which serve data without a window) the series is emitted once per active tier with ` + "`" + `period=\"\"` + "`" + `. For warm and cold tiers the metric is emitted once per configured period that maps to the tier (24h -> warm; 7d/30d/90d/365d -> cold), so operators can write ` + "`" + `max(data_age_seconds{period=\"30d\"})` + "`" + `-style queries. v1.8.0 BREAKING: the prior empty-period legacy series for warm/cold tiers has been removed; aggregations like ` + "`" + `sum(data_age_seconds{tier=\"warm\"})` + "`" + ` now sum across the configured periods mapped to that tier instead of double-counting a legacy series.", unit: "", constLabels: {project="default"}, variableLabels: {tier,period}}`,
 		`Desc{fqName: "hyperping_excluded_monitors", help: "Number of monitors filtered out by --exclude-name-pattern on the last cache refresh; hyperping_monitors counts the visible remainder.", unit: "", constLabels: {project="default"}, variableLabels: {}}`,
 		`Desc{fqName: "hyperping_healthcheck_paused", help: "Whether the healthcheck is paused (1) or active (0).", unit: "", constLabels: {project="default"}, variableLabels: {uuid,name}}`,
@@ -419,6 +419,7 @@ func TestRegistry_DefaultConfigDescSetParity(t *testing.T) {
 		`Desc{fqName: "hyperping_tenant_avg_sla_ratio", help: "Average SLA ratio across all monitors for the labelled period.", unit: "", constLabels: {project="default"}, variableLabels: {period}}`,
 		`Desc{fqName: "hyperping_tenant_health_score", help: "Composite tenant health score from 0 to 100.", unit: "", constLabels: {project="default"}, variableLabels: {}}`,
 		`Desc{fqName: "hyperping_tenant_monitors_up_ratio", help: "Fraction of monitors currently up (0–1).", unit: "", constLabels: {project="default"}, variableLabels: {}}`,
+		`Desc{fqName: "hyperping_tier_ttl_seconds", help: "Effective refresh interval in seconds of each active cache tier (hot, warm, cold). Legacy mode reports a single hot tier equal to --cache-ttl. Used by HyperpingDataStale to derive per-tier staleness thresholds.", unit: "", constLabels: {project="default"}, variableLabels: {tier}}`,
 	}
 	sort.Strings(wantDescs)
 

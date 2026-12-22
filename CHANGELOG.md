@@ -26,9 +26,12 @@ All notable changes to this project will be documented in this file.
 - CI now runs `goreleaser check` and a snapshot build on every pull request
   (`Release dry-run`) and lints the workflows with actionlint, so release
   breakage surfaces before a tag is pushed.
+- `hyperping_tier_ttl_seconds{tier}` gauge with each active tier's effective
+  refresh interval. `HyperpingDataStale` alerts at 2x that value per tier.
 
 ### Changed
 
+- `hyperping_cache_ttl_seconds` reports the effective hot TTL in tiered mode.
 - The Hyperping API client now comes from the official module
   `github.com/hyperping/hyperping-go` v0.11.0 (was
   `github.com/develeap/hyperping-go` v0.7.1). The develeap module is
@@ -59,6 +62,16 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Tiered mode: `hyperping_scrape_success` now reflects the latest HOT
+  refresh attempt (it stayed 1 while a stale snapshot was served).
+- Tiered mode: a total WARM failure (reports, maintenance and every MCP
+  call failing) keeps the previous snapshot, so
+  `hyperping_data_age_seconds{tier="warm"}` grows instead of resetting to 0.
+- A failed `ListOutages` keeps the previous active outage set instead of
+  clearing it.
+- `HyperpingDataStale` now fires for the warm and cold tiers (previously
+  its join silently dropped them) and no longer errors when several
+  exporters share a `project` label.
 - OTLP push emitted `hyperping_monitor_sla_ratio` in the 0-100 range because
   the Hyperping API reports SLA as a percentage. The bridge now divides by
   100 so the value is a true ratio in [0, 1], matching `/metrics`.

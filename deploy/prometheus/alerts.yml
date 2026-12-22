@@ -261,17 +261,33 @@ groups:
             The hyperping-exporter has failed to scrape the Hyperping API for 5+ minutes.
             Metrics are stale. Check API key validity and network connectivity.
 
-      # Threshold is 2x the configured cache TTL, read directly from the exporter.
-      # This automatically adapts when --cache-ttl is changed; no manual threshold update needed.
+      # hyperping_data_age_seconds carries {tier, period, project} while
+      # hyperping_tier_ttl_seconds carries {tier, project}. The threshold for
+      # every tier is 2x that tier's own effective refresh interval, so it
+      # adapts to --cache-ttl (legacy mode), --hot-ttl / --warm-ttl /
+      # --cold-ttl and per-project cache overrides with no manual tuning.
+      #
+      # The join uses ignoring(period) rather than on(project) so that
+      # instance and job also take part in the match: two exporters that
+      # share a project label (the default is "default" for every
+      # single-project deployment) must not collide into a
+      # many-to-many match error, which would silently disable the rule.
+      #
+      # A tier that has never completed a refresh emits no data_age series,
+      # so it is not covered here; use HyperpingExporterScrapeFailure and
+      # readiness probes for startup failures.
       - alert: HyperpingDataStale
-        expr: hyperping_data_age_seconds > (2 * hyperping_cache_ttl_seconds)
+        expr: |
+          hyperping_data_age_seconds
+            > ignoring(period) group_left()
+          (2 * hyperping_tier_ttl_seconds)
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "Hyperping metrics data is stale ({{ $value | humanizeDuration }} old)"
+          summary: "Hyperping {{ $labels.tier }}-tier data is stale ({{ $value | humanizeDuration }} old)"
           description: >-
-            The hyperping-exporter cache has not been refreshed in {{ $value | humanizeDuration }}.
+            The hyperping-exporter {{ $labels.tier }}-tier cache has not been refreshed in {{ $value | humanizeDuration }}.
             The exporter may be stalled. Restart if the issue persists.
 
 # Alertmanager inhibition rules (add to your alertmanager.yml):
