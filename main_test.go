@@ -717,6 +717,105 @@ func TestParseConfig_DisableMetricsEndpoint_WithOTLP(t *testing.T) {
 	assert.Equal(t, "otel:4317", cfg.otlpEndpoint)
 }
 
+func TestParseConfig_MCPURLHostValidation(t *testing.T) {
+	tests := []struct {
+		url string
+		ok  bool
+	}{
+		{"https://mcp.hyperping.io/mcp", true},
+		{"http://localhost", true},
+		{"http://localhost:8080/mcp", true},
+		{"http://localhost.evil.com/mcp", false},
+		{"http://localhost@evil.com/mcp", false},
+		{"http://localhostevil.com", false},
+		{"http://example.com/mcp", false},
+		{"https://", false},
+		{"htttps://mcp.hyperping.io", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.url, func(t *testing.T) {
+			resetFlags(t, []string{"test", "--mcp-url", tt.url})
+			t.Setenv("HYPERPING_API_KEY", "testkey")
+			var buf bytes.Buffer
+			_, ok := parseConfigOut(&buf)
+			assert.Equal(t, tt.ok, ok, buf.String())
+		})
+	}
+}
+
+func TestParseConfig_CacheTTLMustBePositive(t *testing.T) {
+	for _, v := range []string{"0", "0s", "-5s"} {
+		t.Run(v, func(t *testing.T) {
+			resetFlags(t, []string{"test", "--cache-ttl=" + v})
+			t.Setenv("HYPERPING_API_KEY", "testkey")
+			var buf bytes.Buffer
+			_, ok := parseConfigOut(&buf)
+			assert.False(t, ok)
+			assert.Contains(t, buf.String(), "--cache-ttl")
+		})
+	}
+}
+
+func TestParseConfig_TierTTLsMustBePositiveInTieredMode(t *testing.T) {
+	for _, f := range []string{"--hot-ttl", "--warm-ttl", "--cold-ttl"} {
+		t.Run(f, func(t *testing.T) {
+			resetFlags(t, []string{"test", "--cache-mode=tiered", f + "=0s"})
+			t.Setenv("HYPERPING_API_KEY", "testkey")
+			var buf bytes.Buffer
+			_, ok := parseConfigOut(&buf)
+			assert.False(t, ok)
+			assert.Contains(t, buf.String(), f)
+		})
+	}
+}
+
+func TestParseConfig_OTLPProtocolAccepted(t *testing.T) {
+	tests := map[string]string{
+		"grpc":          "grpc",
+		"http":          "http",
+		"http/protobuf": "http",
+		"HTTP/Protobuf": "http",
+	}
+	for in, want := range tests {
+		t.Run(in, func(t *testing.T) {
+			resetFlags(t, []string{"test", "--otlp-endpoint", "localhost:4318", "--otlp-protocol", in})
+			t.Setenv("HYPERPING_API_KEY", "testkey")
+			cfg, ok := parseConfig()
+			require.True(t, ok)
+			assert.Equal(t, want, cfg.otlpProtocol)
+		})
+	}
+}
+
+func TestParseConfig_OTLPProtocolFromEnvHTTPProtobuf(t *testing.T) {
+	resetFlags(t, []string{"test", "--otlp-endpoint", "localhost:4318"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	assert.Equal(t, "http", cfg.otlpProtocol)
+}
+
+func TestParseConfig_OTLPMetricsSpecificEnvTakesPrecedence(t *testing.T) {
+	resetFlags(t, []string{"test", "--otlp-endpoint", "localhost:4317"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=generic")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "Authorization=metrics")
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	assert.Equal(t, "Authorization=metrics", cfg.otlpHeaders)
+}
+
+func TestParseConfig_OTLPHeadersFlagBeatsEnv(t *testing.T) {
+	resetFlags(t, []string{"test", "--otlp-endpoint", "localhost:4317", "--otlp-headers", "Authorization=flag"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=generic")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_HEADERS", "Authorization=metrics")
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	assert.Equal(t, "Authorization=flag", cfg.otlpHeaders)
+}
+
 // Single-key mode must keep emitting the 7d/30d series and the tenant health
 // score (which needs 30d reports) without any flag: pre-1.8 behaviour.
 func TestParseConfig_SingleKey_DefaultPeriods(t *testing.T) {

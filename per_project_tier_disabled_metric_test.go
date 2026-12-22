@@ -222,3 +222,21 @@ func TestRun_TierDisabledMetricEmptyWhenAllEnabled(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisterTierDisabledMetric_HonoursNamespace(t *testing.T) {
+	bFalse := false
+	cfg := config{
+		namespace: "acme",
+		projects:  []projectConfig{{ID: "p", APIKey: "a", Cache: &projectCacheOverride{WarmEnabled: &bFalse}}},
+	}
+	reg := prometheus.NewRegistry()
+	registerTierDisabledMetric(reg, cfg)
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	names := map[string]bool{}
+	for _, mf := range mfs {
+		names[mf.GetName()] = true
+	}
+	assert.True(t, names["acme_exporter_tier_disabled"], "got %v", names)
+	assert.False(t, names["hyperping_exporter_tier_disabled"])
+}

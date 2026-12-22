@@ -1544,22 +1544,46 @@ func countOpenIncidents(incidents []hyperping.Incident) int {
 	return count
 }
 
-// sanitizeURL strips query parameters and fragments from a URL to prevent
-// label cardinality explosion from session tokens or trace IDs in query strings.
-// On parse failure it falls back to a simple string truncation at '?' or '#'
-// so that query params are never leaked even when the URL is malformed.
+// sanitizeURL strips userinfo, query parameters and fragments from a URL and
+// caps the result at maxLabelValueBytes. Userinfo (user:pass@) would otherwise
+// leak credentials into a label; query strings and fragments (session tokens,
+// trace IDs) would explode label cardinality.
+// On parse failure it falls back to string surgery so that neither query
+// params nor userinfo are leaked even when the URL is malformed.
 func sanitizeURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
-		// Fallback: strip at the first query/fragment delimiter without url.Parse.
-		if i := strings.IndexAny(raw, "?#"); i != -1 {
-			return raw[:i]
-		}
+		return capLabel(stripUserinfo(trimAtQueryOrFragment(raw)))
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	return capLabel(u.String())
+}
+
+func trimAtQueryOrFragment(raw string) string {
+	if i := strings.IndexAny(raw, "?#"); i != -1 {
+		return raw[:i]
+	}
+	return raw
+}
+
+// stripUserinfo removes a "user[:pass]@" prefix from the authority of a
+// scheme://authority/path string. An '@' that appears after the authority
+// (in the path) is left alone.
+func stripUserinfo(raw string) string {
+	_, rest, found := strings.Cut(raw, "://")
+	if !found {
 		return raw
 	}
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String()
+	authority, _, _ := strings.Cut(rest, "/")
+	at := strings.LastIndex(authority, "@")
+	if at == -1 {
+		return raw
+	}
+	scheme := raw[:len(raw)-len(rest)]
+	return scheme + rest[at+1:]
 }
 
 // maxLabelValueBytes caps every monitor-name-derived label value so a

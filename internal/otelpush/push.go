@@ -10,6 +10,7 @@ package otelpush
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -22,8 +23,9 @@ import (
 
 // Config holds the OTLP push configuration.
 type Config struct {
-	// Endpoint is the gRPC or HTTP endpoint of the OTel collector.
-	// Example: "localhost:4317" (gRPC) or "localhost:4318" (HTTP).
+	// Endpoint is the gRPC or HTTP endpoint of the OTel collector, either
+	// host:port ("localhost:4317") or a URL ("http://localhost:4318"). For
+	// the HTTP protocol a URL is a base URL; "/v1/metrics" is appended.
 	Endpoint string
 	// Protocol selects the transport: "grpc" (default) or "http".
 	// Case-insensitive; any other value is rejected by NewPusher.
@@ -61,6 +63,14 @@ type Pusher struct {
 // cfg.Protocol must be "grpc" or "http" (case-insensitive); any other value
 // returns an error. The returned Pusher must be shut down via Shutdown.
 func NewPusher(ctx context.Context, cfg Config, colls []*collector.Collector) (*Pusher, error) {
+	sources := make([]CollectorSource, len(colls))
+	for i, c := range colls {
+		sources[i] = c
+	}
+	return newPusher(ctx, cfg, sources)
+}
+
+func newPusher(ctx context.Context, cfg Config, sources []CollectorSource) (*Pusher, error) {
 	exp, err := newExporter(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -73,11 +83,6 @@ func NewPusher(ctx context.Context, cfg Config, colls []*collector.Collector) (*
 
 	reader := sdkmetric.NewPeriodicReader(exp, sdkmetric.WithInterval(interval))
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
-
-	sources := make([]CollectorSource, len(colls))
-	for i, c := range colls {
-		sources[i] = c
-	}
 
 	if err := RegisterBridgeCallbacks(provider, sources, cfg.Namespace); err != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -108,8 +113,13 @@ func newExporter(ctx context.Context, cfg Config) (sdkmetric.Exporter, error) {
 }
 
 func newGRPCExporter(ctx context.Context, cfg Config) (sdkmetric.Exporter, error) {
-	opts := []otlpmetricgrpc.Option{
-		otlpmetricgrpc.WithEndpoint(cfg.Endpoint),
+	var opts []otlpmetricgrpc.Option
+	if strings.Contains(cfg.Endpoint, "://") {
+		// URL form (OTEL_EXPORTER_OTLP_ENDPOINT spec shape); the scheme
+		// selects TLS, the path is irrelevant to gRPC.
+		opts = append(opts, otlpmetricgrpc.WithEndpointURL(cfg.Endpoint))
+	} else {
+		opts = append(opts, otlpmetricgrpc.WithEndpoint(cfg.Endpoint))
 	}
 	if cfg.Insecure {
 		opts = append(opts, otlpmetricgrpc.WithInsecure())
@@ -121,8 +131,19 @@ func newGRPCExporter(ctx context.Context, cfg Config) (sdkmetric.Exporter, error
 }
 
 func newHTTPExporter(ctx context.Context, cfg Config) (sdkmetric.Exporter, error) {
-	opts := []otlpmetrichttp.Option{
-		otlpmetrichttp.WithEndpoint(cfg.Endpoint),
+	var opts []otlpmetrichttp.Option
+	if strings.Contains(cfg.Endpoint, "://") {
+		// URL form: per the OTel spec the generic endpoint is a base URL and
+		// the signal path is appended to it. WithEndpointURL uses the path
+		// verbatim, so append it here.
+		u, err := url.Parse(cfg.Endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("invalid OTLP endpoint %q: %w", cfg.Endpoint, err)
+		}
+		u.Path = strings.TrimRight(u.Path, "/") + "/v1/metrics"
+		opts = append(opts, otlpmetrichttp.WithEndpointURL(u.String()))
+	} else {
+		opts = append(opts, otlpmetrichttp.WithEndpoint(cfg.Endpoint))
 	}
 	if cfg.Insecure {
 		opts = append(opts, otlpmetrichttp.WithInsecure())

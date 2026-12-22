@@ -1158,12 +1158,25 @@ func TestSanitizeURL(t *testing.T) {
 		{"fallback: error with query", "http://example.com/%ZZ?token=secret", "http://example.com/%ZZ"},
 		{"fallback: error with fragment", "http://example.com/%ZZ#frag", "http://example.com/%ZZ"},
 		{"fallback: error no delimiter", "http://example.com/%ZZ", "http://example.com/%ZZ"},
+		{"strips user and password", "https://user:s3cret@example.com/path", "https://example.com/path"},
+		{"strips user only", "https://token@example.com/path?x=1", "https://example.com/path"},
+		{"keeps port when stripping userinfo", "https://u:p@example.com:8443/", "https://example.com:8443/"},
+		{"fallback: strips userinfo on parse error", "http://u:p@example.com/%ZZ?q=1", "http://example.com/%ZZ"},
+		{"fallback: strips userinfo with bad port", "http://u:p@example.com:bad/x", "http://example.com:bad/x"},
+		{"fallback: at sign in path is kept", "http://example.com/%ZZ/a@b", "http://example.com/%ZZ/a@b"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.expected, sanitizeURL(tt.input))
 		})
 	}
+}
+
+func TestSanitizeURL_CapsLength(t *testing.T) {
+	long := "https://example.com/" + strings.Repeat("a", 4*maxLabelValueBytes)
+	got := sanitizeURL(long)
+	assert.LessOrEqual(t, len(got), maxLabelValueBytes)
+	assert.True(t, strings.HasPrefix(got, "https://example.com/aaa"))
 }
 
 func TestNewClientMetrics(t *testing.T) {

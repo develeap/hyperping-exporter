@@ -107,7 +107,7 @@ func createInstruments(meter metric.Meter, ns string) (bridgeInstruments, error)
 	if b.slaRatio, err = newGauge(meter, ns+"_monitor_sla_ratio", "Monitor SLA as a ratio (0-1) over the labelled period.", "1"); err != nil {
 		return b, err
 	}
-	if b.dataAge, err = newGauge(meter, ns+"_data_age_seconds", "Seconds elapsed since the last successful API cache refresh, labelled by tier.", "s"); err != nil {
+	if b.dataAge, err = newGauge(meter, ns+"_data_age_seconds", "Seconds elapsed since the last successful API cache refresh, labelled by tier and period.", "s"); err != nil {
 		return b, err
 	}
 	if b.tenantUpRatio, err = newGauge(meter, ns+"_tenant_monitors_up_ratio", "Fraction of monitors currently up (0-1).", "1"); err != nil {
@@ -412,19 +412,37 @@ func emitMTTAMetrics(
 	}
 }
 
+// emitDataAgeMetrics mirrors the Prometheus data_age_seconds series: hot has
+// no window (period=""), warm and cold fan out one series per configured
+// period mapped to that tier. Tiers without a successful refresh are skipped.
 func emitDataAgeMetrics(
 	o metric.Observer,
 	snap collector.Snapshot,
 	projAttr attribute.KeyValue,
 	dataAge metric.Float64ObservableGauge,
 ) {
-	for tier, age := range snap.DataAges {
+	observe := func(tier, period string, age float64) {
 		o.ObserveFloat64(dataAge, age,
 			metric.WithAttributes(
 				attribute.String("tier", tier),
+				attribute.String("period", period),
 				projAttr,
 			),
 		)
+	}
+	for tier, age := range snap.DataAges {
+		if age <= 0 {
+			continue
+		}
+		if tier == "hot" {
+			observe(tier, "", age)
+			continue
+		}
+		for _, period := range snap.Periods {
+			if collector.PeriodTier(period) == tier {
+				observe(tier, period, age)
+			}
+		}
 	}
 }
 
