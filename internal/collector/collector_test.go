@@ -1178,7 +1178,14 @@ func TestSanitizeURL(t *testing.T) {
 		{"leak: single slash after scheme", "http:/u:p@host/x", "http:/host/x"},
 		{"leak: slash in password with scheme", "http://u:p/ss@host/x", "http://host/x"},
 		{"leak: :// in password with scheme", "http://u:a://b@host/x", "http://host/x"},
+		{"leak: leading space before scheme", " http://u:p@host/x", " http://host/x"},
+		{"leak: underscore scheme", "my_svc://u:p@host/x", "my_svc://host/x"},
+		{"leak: underscore scheme empty user", "redis_tls://:p@host:6379", "redis_tls://host:6379"},
+		{"leak: angle bracket before scheme", "<http://u:p@host/x>", "<http://host/x>"},
+		{"leak: empty scheme", "://u:p@host/x", "://host/x"},
 		// Valid or ambiguous inputs that must not be mangled.
+		{"strip: over-strips word:text with path at sign", "dns:example.com/a@b", "b"},
+		{"keep: invalid scheme without userinfo", "my_svc://host:5432/db", "my_svc://host:5432/db"},
 		{"keep: at sign in path", "https://example.com/a@b", "https://example.com/a@b"},
 		{"keep: ipv6", "http://[::1]:8080/x", "http://[::1]:8080/x"},
 		{"keep: ipv6 with at sign in path", "http://[::1]:8080/a@b", "http://[::1]:8080/a@b"},
@@ -1205,7 +1212,7 @@ func TestSanitizeURL(t *testing.T) {
 // nor the password appears in the output, and that the cap holds. Passwords
 // contain a non-digit so they cannot be confused with a port (see stripUserinfo).
 func TestSanitizeURL_NeverLeaksSecret(t *testing.T) {
-	prefixes := []string{"", "//", "http://", "https://", "tcp://", "http:/", "svc+x.y://"}
+	prefixes := []string{"", "//", "http://", "https://", "tcp://", "http:/", "svc+x.y://", " http://", "\thttp://", "my_svc://", "<http://", "(tcp)://", "1http://", "://"}
 	users := []string{"user", "tok3n", "a.b-c_d"}
 	passes := []string{"", "pw", "p/ss", "p:ss", "p@ss", "a://b", "x/y/z", "9a/9", "S3cr3t!/:@//"}
 	hosts := []string{"host", "host:8443", "[::1]:8080", "example.com"}

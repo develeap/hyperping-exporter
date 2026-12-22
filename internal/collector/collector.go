@@ -1620,7 +1620,8 @@ var reURLPrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*(?:://|:/)`)
 // scheme:/authority/path (malformed single slash, the single slash is
 // preserved), //authority/path or schemeless authority/path strings.
 //
-// Rule: after an optional prefix (reURLPrefix or "//"), the text before the
+// Rule: after an optional prefix (reURLPrefix, "//", or any text without '/',
+// '@' or ':' before the first "://" such as " http" or "my_svc"), the text before the
 // first '/' is the authority. If it contains '@', everything up to its last
 // '@' is dropped. Otherwise, the userinfo may itself contain an unencoded '/'
 // or "://". That is assumed when the authority is not a bracketed IPv6 host,
@@ -1631,6 +1632,8 @@ var reURLPrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*(?:://|:/)`)
 // "user:p/ss@host/a@b" or "http://x:y/a@b") is treated as userinfo, because
 // leaking a credential is worse than over-stripping a label. A password made
 // only of digits before its '/' ("u:123/x@h") looks like host:port and is not
+// recognised. A '/' in a username with no ':' ("us/er@host/p" style, or
+// "us/er:pw@host") and an empty authority ("http:///u:p@host") are also not
 // recognised. "https://example.com/a@b", "host/a@b" and "host:443/a@b" are
 // kept. Email-like values ("a@b.com", "mailto:a@b.com") look like userinfo and
 // are reduced to the part after the last '@'.
@@ -1640,6 +1643,10 @@ func stripUserinfo(raw string) string {
 		prefix, rest = loc, raw[len(loc):]
 	} else if strings.HasPrefix(raw, "//") {
 		prefix, rest = "//", raw[2:]
+	} else if i := strings.Index(raw, "://"); i != -1 && !strings.ContainsAny(raw[:i], "/@:") {
+		// Not a valid RFC 3986 scheme (leading space, '_', '<', ...) but still
+		// shaped like "junk://authority": treat it as the separator.
+		prefix, rest = raw[:i+3], raw[i+3:]
 	}
 	authority, _, _ := strings.Cut(rest, "/")
 	if at := strings.LastIndex(authority, "@"); at != -1 {
