@@ -806,10 +806,28 @@ def main() -> int:
               "servicemonitor-enabled: interval passes through")
     assert_scalars_clean(rendered, "servicemonitor-enabled")
 
-    # Case SA1 — annotation scrape + ServiceMonitor would double-scrape: fail at render.
-    assert_fail("SA1-servicemonitor-with-annotations",
-                "servicemonitor-with-annotations-fails.values.yaml",
-                "scrapeAnnotations")
+    # Case SA1 — scrapeAnnotations unset + ServiceMonitor: annotations switch off
+    # automatically, so the Pod is not scraped twice and nothing needs extra flags.
+    rendered = helm_template("servicemonitor-auto.values.yaml")
+    assert find_all(rendered, "ServiceMonitor"), "FAIL SA1: ServiceMonitor missing"
+    annos = find_deployment(rendered)["spec"]["template"]["metadata"].get("annotations") or {}
+    assert not [k for k in annos if k.startswith("prometheus.io/")], \
+        f"FAIL SA1: prometheus.io/* annotations must be absent when unset; got {annos!r}"
+    print("PASS SA1: unset scrapeAnnotations + ServiceMonitor drops the annotations")
+
+    # Case SA1b — an explicit scrapeAnnotations=true is respected (operator's choice).
+    rendered = helm_template("servicemonitor-with-annotations.values.yaml")
+    annos = find_deployment(rendered)["spec"]["template"]["metadata"]["annotations"]
+    assert annos.get("prometheus.io/scrape") == "true", \
+        f"FAIL SA1b: explicit true must keep the annotations; got {annos!r}"
+    print("PASS SA1b: explicit scrapeAnnotations=true is honoured")
+
+    # Case SA1c — the default (no ServiceMonitor) still renders the annotations.
+    rendered = helm_template("default.values.yaml")
+    annos = find_deployment(rendered)["spec"]["template"]["metadata"].get("annotations") or {}
+    assert annos.get("prometheus.io/scrape") == "true", \
+        f"FAIL SA1c: default must keep the annotations; got {annos!r}"
+    print("PASS SA1c: default keeps prometheus.io/* annotations")
 
     # Case SA2 — opting out of the annotations lets the ServiceMonitor render.
     rendered = helm_template("servicemonitor-no-annotations.values.yaml")
