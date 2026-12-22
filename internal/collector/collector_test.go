@@ -1199,6 +1199,9 @@ func TestSanitizeURL(t *testing.T) {
 		{"keep: empty string", "", ""},
 		{"keep: no at sign", "just-a-name", "just-a-name"},
 		{"keep: single slash no userinfo", "http:/host/x", "http:/host/x"},
+		{"strip: at before separator", "@://u:p@host", "@://host"},
+		{"strip: at in non-RFC prefix", "x@1http://u:p@host/p", "x@1http://host/p"},
+		{"strip: bracketed prefix", "[::1]://u:p@host/p", "[::1]://host/p"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1212,7 +1215,7 @@ func TestSanitizeURL(t *testing.T) {
 // nor the password appears in the output, and that the cap holds. Passwords
 // contain a non-digit so they cannot be confused with a port (see stripUserinfo).
 func TestSanitizeURL_NeverLeaksSecret(t *testing.T) {
-	prefixes := []string{"", "//", "http://", "https://", "tcp://", "http:/", "svc+x.y://", " http://", "\thttp://", "my_svc://", "<http://", "(tcp)://", "1http://", "://"}
+	prefixes := []string{"", "//", "http://", "https://", "tcp://", "http:/", "svc+x.y://", " http://", "\thttp://", "my_svc://", "<http://", "(tcp)://", "1http://", "://", "x@1http://", "a@ b://", "[::1]://"}
 	users := []string{"user", "tok3n", "a.b-c_d"}
 	passes := []string{"", "pw", "p/ss", "p:ss", "p@ss", "a://b", "x/y/z", "9a/9", "S3cr3t!/:@//"}
 	hosts := []string{"host", "host:8443", "[::1]:8080", "example.com"}

@@ -1592,7 +1592,7 @@ func countOpenIncidents(incidents []hyperping.Incident) int {
 func sanitizeURL(raw string) string {
 	// Strip userinfo by string surgery first: url.Parse leaves it in place for
 	// schemeless inputs such as "user:pass@host/path" (parsed as scheme "user").
-	raw = stripUserinfo(trimAtQueryOrFragment(raw))
+	raw = legacyStripUserinfo(stripUserinfo(trimAtQueryOrFragment(raw)))
 	u, err := url.Parse(raw)
 	if err != nil {
 		return capLabel(raw)
@@ -1620,8 +1620,9 @@ var reURLPrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*(?:://|:/)`)
 // scheme:/authority/path (malformed single slash, the single slash is
 // preserved), //authority/path or schemeless authority/path strings.
 //
-// Rule: after an optional prefix (reURLPrefix, "//", or any text without '/',
-// '@' or ':' before the first "://" such as " http" or "my_svc"), the text before the
+// Rule: after an optional prefix (reURLPrefix, "//", or any text without '/'
+// or ':' (a leading '[' lifts the ':' limit) before the first "://" such as
+// " http", "my_svc" or "[::1]"), the text before the
 // first '/' is the authority. If it contains '@', everything up to its last
 // '@' is dropped. Otherwise, the userinfo may itself contain an unencoded '/'
 // or "://". That is assumed when the authority is not a bracketed IPv6 host,
@@ -1634,7 +1635,9 @@ var reURLPrefix = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]*(?:://|:/)`)
 // only of digits before its '/' ("u:123/x@h") looks like host:port and is not
 // recognised. A '/' in a username with no ':' ("us/er@host/p" style, or
 // "us/er:pw@host") and an empty authority ("http:///u:p@host") are also not
-// recognised. "https://example.com/a@b", "host/a@b" and "host:443/a@b" are
+// recognised. Odd text before the first "://" (an '@' or a bracketed host, as in
+// "x@1http://u:p@host" or "[::1]://u:p@host") is covered by the
+// legacyStripUserinfo second pass. "https://example.com/a@b", "host/a@b" and "host:443/a@b" are
 // kept. Email-like values ("a@b.com", "mailto:a@b.com") look like userinfo and
 // are reduced to the part after the last '@'.
 func stripUserinfo(raw string) string {
@@ -1643,7 +1646,7 @@ func stripUserinfo(raw string) string {
 		prefix, rest = loc, raw[len(loc):]
 	} else if strings.HasPrefix(raw, "//") {
 		prefix, rest = "//", raw[2:]
-	} else if i := strings.Index(raw, "://"); i != -1 && !strings.ContainsAny(raw[:i], "/@:") {
+	} else if i := strings.Index(raw, "://"); i != -1 && !strings.Contains(raw[:i], "/") && (!strings.Contains(raw[:i], ":") || strings.HasPrefix(raw, "[")) {
 		// Not a valid RFC 3986 scheme (leading space, '_', '<', ...) but still
 		// shaped like "junk://authority": treat it as the separator.
 		prefix, rest = raw[:i+3], raw[i+3:]
@@ -1659,6 +1662,25 @@ func stripUserinfo(raw string) string {
 		return prefix + rest[at+1:]
 	}
 	return raw
+}
+
+// legacyStripUserinfo is the original, narrower rule: when no '/' precedes the
+// first "://", the authority after it is cut at the first '/' and everything up
+// to its last '@' is dropped. It runs after stripUserinfo so that inputs the
+// newer logic does not recognise are never less sanitised than before.
+func legacyStripUserinfo(raw string) string {
+	prefix, rest := "", raw
+	if scheme, after, found := strings.Cut(raw, "://"); found && !strings.Contains(scheme, "/") {
+		prefix, rest = scheme+"://", after
+	} else if strings.HasPrefix(raw, "//") {
+		prefix, rest = "//", raw[2:]
+	}
+	authority, _, _ := strings.Cut(rest, "/")
+	at := strings.LastIndex(authority, "@")
+	if at == -1 {
+		return raw
+	}
+	return prefix + rest[at+1:]
 }
 
 // userinfoMayContainSlash reports whether an authority that has no '@' before

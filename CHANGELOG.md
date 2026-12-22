@@ -69,7 +69,8 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - URL label sanitising no longer leaks userinfo for malformed inputs: `://` inside userinfo,
-  an unencoded `/` in the password, and the single-slash `http:/user:pw@host` form.
+  an unencoded `/` in the password, the single-slash `http:/user:pw@host` form, and
+  non-RFC text (spaces, `@`, `[::1]`) before `://`.
 - `sanitizeURL` strips userinfo from schemeless (`user:pass@host/path`) and protocol-relative (`//user:pass@host`) monitor URLs.
 - Tiered mode: an enabled tier that has never succeeded now emits
   `hyperping_data_age_seconds` counting from process start, so
