@@ -15,6 +15,6 @@ actions_setup_python_tag: v7.1.0
 # surfaces as a fail-loud diff rather than a silent kubeconform regression.
 datreeio_crds_catalog_ref: "0c4b71928a420187ee523cf3e11b311dcb2b6649"
 docker_hub_image_repo: khaledsalhabdeveleap/hyperping-exporter
-docker_hub_image_tag: "1.4.1"
+docker_hub_image_tag: "1.8.2"
 # kindest/node minor v1.34.x — the resolver captures the patch+digest
 # from kind release notes and writes them to tests/artifacts/.

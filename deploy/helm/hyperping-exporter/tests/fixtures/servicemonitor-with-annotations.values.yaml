@@ -1,0 +1,5 @@
+scrapeAnnotations: true
+config:
+  apiKey: x
+serviceMonitor:
+  enabled: true

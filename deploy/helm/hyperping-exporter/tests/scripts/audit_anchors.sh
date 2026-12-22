@@ -12,7 +12,7 @@
 # Anchor list (kept in lockstep with tests/admission_env.sh):
 #   - hyperping-pss       (KIND_CLUSTER_NAME)
 #   - hyperping-pss-test  (TEST_NAMESPACE)
-#   - khaledsalhabdeveleap/hyperping-exporter:1.4.1  (LIVE_BOOT_IMAGE)
+#   - khaledsalhabdeveleap/hyperping-exporter:1.8.2  (LIVE_BOOT_IMAGE)
 #
 # Permitted occurrences:
 #   - tests/admission_env.sh   (sole declarer)

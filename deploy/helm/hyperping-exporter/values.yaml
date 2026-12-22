@@ -319,10 +319,12 @@ service:
   annotations: {}
 
 # Render the prometheus.io/* scrape annotations on the Pod (annotation-based
-# discovery). Set to false when scraping through the ServiceMonitor below:
-# enabling both is rejected at render time because it scrapes the Pod twice.
+# discovery). Unset (null, the default) means automatic: the annotations are
+# rendered unless serviceMonitor.enabled is true, so the Pod is never scraped
+# twice by accident. Set true or false to force either behaviour (true together
+# with a ServiceMonitor scrapes the Pod twice and duplicates series).
 # Ignored (no annotations) when config.disableMetricsEndpoint is true.
-scrapeAnnotations: true
+scrapeAnnotations: null
 
 # ServiceMonitor (Prometheus Operator CRD). Default off because rendering a
 # ServiceMonitor requires the cluster to have `monitoring.coreos.com` CRDs
@@ -330,9 +332,8 @@ scrapeAnnotations: true
 # kube-prometheus-stack, rancher-monitoring, or any other Prometheus Operator
 # distribution should set `serviceMonitor.enabled: true` explicitly. Clusters
 # that scrape via pod-annotation discovery use the prometheus.io/* annotations
-# on the Deployment (scrapeAnnotations: true, the default) and leave this
-# disabled. Enabling both is rejected at render time (duplicate series): set
-# scrapeAnnotations=false together with serviceMonitor.enabled=true.
+# on the Deployment (the default) and leave this disabled. Enabling this turns
+# the annotations off automatically unless scrapeAnnotations is set to true.
 serviceMonitor:
   enabled: false
   # Passed verbatim to the endpoint. Needed when config.webConfigSecret.tls is
