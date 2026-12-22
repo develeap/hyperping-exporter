@@ -75,9 +75,38 @@ helm install hyperping-exporter develeap/hyperping-exporter \
 |-------|---------|-------------|
 | `otlp.endpoint` | `""` | OTLP collector `host:port`. Empty disables push. Env: `OTEL_EXPORTER_OTLP_ENDPOINT`. |
 | `otlp.protocol` | `"grpc"` | Transport: `"grpc"` (port 4317) or `"http"` (port 4318). Env: `OTEL_EXPORTER_OTLP_PROTOCOL`. |
-| `otlp.headers` | `""` | Comma-separated `key=value` pairs for OTLP request headers. Env: `OTEL_EXPORTER_OTLP_HEADERS`. |
+| `otlp.headers` | `""` | Comma-separated `key=value` pairs for OTLP request headers. Rendered as a CLI argument, so **not recommended for credentials**; use `otlp.headersSecretRef`. Env: `OTEL_EXPORTER_OTLP_HEADERS`. |
+| `otlp.headersSecretRef` | `{name: "", key: ""}` | Read the headers from a Secret key (sets `OTEL_EXPORTER_OTLP_HEADERS` via `secretKeyRef`). Mutually exclusive with `otlp.headers`. |
 | `otlp.interval` | `"60s"` | Push interval (quoted Go duration). Env: none (use `otlp.interval`). |
 | `otlp.insecure` | `false` | Disable TLS (dev/localhost only). Env: `OTEL_EXPORTER_OTLP_INSECURE`. |
+
+Keep bearer tokens out of the Pod spec by storing them in a Secret:
+
+```bash
+kubectl create secret generic otlp-auth --from-literal=headers='Authorization=Bearer <token>'
+helm install hyperping-exporter develeap/hyperping-exporter \
+  --set config.existingSecret=hyperping-api-key \
+  --set otlp.endpoint=otel-collector.monitoring:4317 \
+  --set otlp.headersSecretRef.name=otlp-auth \
+  --set otlp.headersSecretRef.key=headers
+```
+
+**Extra environment** — `extraEnv` and `extraEnvFrom` are passed to the container verbatim (e.g. `HTTPS_PROXY`). They may not redefine variables the chart manages (`HYPERPING_API_KEY`, and `OTEL_EXPORTER_OTLP_HEADERS` when `otlp.headersSecretRef` is set).
+
+**TLS / basic auth on `/metrics`** — put an [exporter-toolkit web config](https://github.com/prometheus/exporter-toolkit/blob/master/docs/web-configuration.md) and the certificate files it references in a Secret; the chart mounts it read-only at `/etc/hyperping-web` and passes `--web.config.file`:
+
+```bash
+kubectl create secret generic exporter-web-config \
+  --from-file=web-config.yml --from-file=tls.crt --from-file=tls.key
+helm install hyperping-exporter develeap/hyperping-exporter \
+  --set config.existingSecret=hyperping-api-key \
+  --set config.webConfigSecret.name=exporter-web-config \
+  --set config.webConfigSecret.tls=true
+```
+
+`web-config.yml` must reference `/etc/hyperping-web/tls.crt` and `/etc/hyperping-web/tls.key`. `config.webConfigSecret.tls=true` switches the probes to HTTPS, the ServiceMonitor endpoint to `https` (supply `serviceMonitor.tlsConfig` to verify the certificate) and adds `prometheus.io/scheme: https`. With `config.webConfigSecret.basicAuth=true` the kubelet cannot authenticate `httpGet` probes, so the chart replaces them with `tcpSocket` probes; give Prometheus credentials via `serviceMonitor.basicAuth`. `config.webConfigFile` alone is rejected because the file would not exist in the container.
+
+**Scraping note**: the Pod always carries `prometheus.io/*` scrape annotations. Do not also enable `serviceMonitor.enabled` against a Prometheus that honours those annotations, or every series is scraped twice. `networkPolicy.enabled` is `false` by default; enable it (see `values.yaml`) to restrict who can reach `/metrics`.
 
 **Network policy note**: the chart's default `networkPolicy.egress` allows TCP/443 to `0.0.0.0/0` minus RFC1918. An in-cluster OTLP collector (gRPC 4317 / HTTP 4318) in private RFC1918 space is blocked by the default `except` list. Set `networkPolicy.egress.except: []` or use `networkPolicy.fqdnRestriction.enabled: true` (Cilium) to permit intra-cluster OTLP traffic.
 

@@ -789,14 +789,12 @@ def main() -> int:
     print("PASS internal-test-key-passes: _test-prefixed key under internal is accepted")
     assert_scalars_clean(rendered, "internal-test-key-passes")
 
-    # Case 38 — config.webConfigFile is currently unsupported (R10).
-    # Setting it would put the binary into TLS mode, but the chart's
-    # probes default to HTTP and the ServiceMonitor's endpoint scheme is
-    # hardcoded to http. Operators must therefore see a render-time
-    # fail() with a clear message rather than a silently-broken Pod.
-    assert_fail("web-config-file-unsupported",
-                "web-config-file-fails.values.yaml",
-                "config.webConfigFile is not supported")
+    # Case 38 — config.webConfigFile without a mounted Secret is rejected:
+    # the path cannot exist in the distroless image, so the Pod would
+    # crash-loop. Operators must use config.webConfigSecret.name instead.
+    assert_fail("web-config-file-no-secret",
+                "web-config-file-no-secret-fails.values.yaml",
+                "config.webConfigSecret.name")
 
     # Case 37 — servicemonitor enabled (template coverage).
     rendered = helm_template("servicemonitor-enabled.values.yaml")
@@ -1185,6 +1183,101 @@ def main() -> int:
         "disable-metrics-no-otlp-fails.values.yaml",
         "disableMetricsEndpoint",
     )
+
+    # ---- secret-backed OTLP headers, extraEnv, web config (TLS / basic auth) ----
+
+    def container(r: str) -> dict:
+        return find_deployment(r)["spec"]["template"]["spec"]["containers"][0]
+
+    def env_by_name(r: str) -> dict[str, dict]:
+        return {e["name"]: e for e in deployment_env(r)}
+
+    # Case SE1 — headers from a Secret: env valueFrom, never a CLI arg.
+    rendered = helm_template("otlp-headers-secret.values.yaml")
+    assert_eq(
+        env_by_name(rendered)["OTEL_EXPORTER_OTLP_HEADERS"],
+        {"name": "OTEL_EXPORTER_OTLP_HEADERS",
+         "valueFrom": {"secretKeyRef": {"name": "otlp-auth", "key": "headers"}}},
+        "SE1: OTEL_EXPORTER_OTLP_HEADERS sourced from secretKeyRef",
+    )
+    assert not any(a.startswith("--otlp-headers") for a in deployment_args(rendered)), \
+        "FAIL SE1: --otlp-headers must not be rendered when headersSecretRef is used"
+    print("PASS SE1: no --otlp-headers CLI arg")
+    assert "HYPERPING_API_KEY" in env_by_name(rendered), \
+        "FAIL SE1: HYPERPING_API_KEY env must be preserved"
+    print("PASS SE1: HYPERPING_API_KEY env preserved")
+    assert_scalars_clean(rendered, "SE1")
+
+    # Case SE2 — plain headers and a secret ref together abort the render.
+    assert_fail("SE2", "otlp-headers-conflict-fails.values.yaml",
+                "otlp.headers and otlp.headersSecretRef")
+    # Case SE3 — secret ref needs both name and key.
+    assert_fail("SE3", "otlp-headers-secret-incomplete-fails.values.yaml",
+                "otlp.headersSecretRef requires both")
+
+    # Case EE1 — extraEnv / extraEnvFrom render; chart env kept.
+    rendered = helm_template("extra-env.values.yaml")
+    assert_eq(env_by_name(rendered)["HTTPS_PROXY"]["value"],
+              "http://proxy.internal:3128", "EE1: extraEnv rendered")
+    assert "HYPERPING_API_KEY" in env_by_name(rendered), \
+        "FAIL EE1: chart-managed HYPERPING_API_KEY must remain"
+    print("PASS EE1: chart-managed env preserved")
+    assert_eq(container(rendered)["envFrom"],
+              [{"secretRef": {"name": "extra-secrets"}}], "EE1: extraEnvFrom rendered")
+    # Case EE2 — extraEnv may not shadow chart-managed variables.
+    assert_fail("EE2", "extra-env-conflict-fails.values.yaml", "extraEnv")
+
+    # Case WC0 — defaults: no web config, HTTP probes, no envFrom.
+    rendered = helm_template("default.values.yaml")
+    c = container(rendered)
+    assert_eq(c["livenessProbe"]["httpGet"].get("scheme"), None,
+              "WC0: default liveness has no explicit scheme")
+    assert "envFrom" not in c, "FAIL WC0: envFrom must be absent by default"
+    assert not any(a.startswith("--web.config.file") for a in c["args"]), \
+        "FAIL WC0: --web.config.file must be absent by default"
+    print("PASS WC0: defaults unchanged (HTTP probes, no web config)")
+
+    # Case WC1 — TLS: arg, mount, HTTPS probes, ServiceMonitor https+tlsConfig.
+    rendered = helm_template("web-config-tls.values.yaml")
+    c = container(rendered)
+    assert_eq(c["args"], BASELINE_ARGS + ["--web.config.file=/etc/hyperping-web/web-config.yml"],
+              "WC1: --web.config.file arg rendered")
+    assert_eq(c["livenessProbe"]["httpGet"]["scheme"], "HTTPS", "WC1: liveness scheme HTTPS")
+    assert_eq(c["readinessProbe"]["httpGet"]["scheme"], "HTTPS", "WC1: readiness scheme HTTPS")
+    assert {"name": "web-config", "mountPath": "/etc/hyperping-web", "readOnly": True} \
+        in c["volumeMounts"], "FAIL WC1: web-config mount missing"
+    vols = find_deployment(rendered)["spec"]["template"]["spec"]["volumes"]
+    assert {"name": "web-config", "secret": {"secretName": "exporter-web-config"}} in vols, \
+        f"FAIL WC1: web-config volume missing; got {vols!r}"
+    print("PASS WC1: web-config volume and mount")
+    assert_eq(find_deployment(rendered)["spec"]["template"]["metadata"]["annotations"]
+              ["prometheus.io/scheme"], "https", "WC1: prometheus.io/scheme annotation")
+    ep = find_all(rendered, "ServiceMonitor")[0]["spec"]["endpoints"][0]
+    assert_eq(ep["scheme"], "https", "WC1: ServiceMonitor scheme https")
+    assert_eq(ep["tlsConfig"]["serverName"], "hyperping-exporter", "WC1: ServiceMonitor tlsConfig")
+    assert_eq(c["securityContext"]["readOnlyRootFilesystem"], True,
+              "WC1: read-only rootfs preserved")
+    assert_scalars_clean(rendered, "WC1")
+
+    # Case WC2 — basic auth: probes cannot authenticate -> tcpSocket;
+    # ServiceMonitor scheme stays http and carries basicAuth.
+    rendered = helm_template("web-config-basic-auth.values.yaml")
+    c = container(rendered)
+    assert_eq(c["args"], BASELINE_ARGS + ["--web.config.file=/etc/hyperping-web/web.yml"],
+              "WC2: custom key reflected in --web.config.file")
+    assert_eq(c["livenessProbe"]["tcpSocket"], {"port": "http"}, "WC2: liveness tcpSocket")
+    assert "httpGet" not in c["livenessProbe"], "FAIL WC2: httpGet must be replaced"
+    assert_eq(c["readinessProbe"]["tcpSocket"], {"port": "http"}, "WC2: readiness tcpSocket")
+    assert_eq(c["readinessProbe"]["periodSeconds"], 5, "WC2: probe timings preserved")
+    ep = find_all(rendered, "ServiceMonitor")[0]["spec"]["endpoints"][0]
+    assert_eq(ep["scheme"], "http", "WC2: ServiceMonitor scheme http")
+    assert_eq(ep["basicAuth"]["password"], {"name": "scrape-auth", "key": "password"},
+              "WC2: ServiceMonitor basicAuth")
+    assert_scalars_clean(rendered, "WC2")
+
+    # Case WC3 — tls/basicAuth flags without a Secret abort the render.
+    assert_fail("WC3", "web-config-tls-no-secret-fails.values.yaml",
+                "config.webConfigSecret.name")
 
     print("\nALL RENDER TESTS PASSED")
     return 0

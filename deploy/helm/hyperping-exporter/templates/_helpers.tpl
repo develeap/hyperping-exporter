@@ -458,18 +458,90 @@ test-only knobs.
 {{- end -}}
 
 {{/*
-validateWebConfigFile (R10). The `config.webConfigFile` knob puts the
-binary into TLS mode (Prometheus client toolkit `--web.config.file`),
-but the chart's probes default to `httpGet.scheme: HTTP` and the
-ServiceMonitor template hardcodes `scheme: http`. Setting the flag in
-isolation produces a permanently-NotReady pod: kubelet probes fail
-against the HTTPS endpoint and Prometheus scrapes also fail. Until the
-chart wires both surfaces to switch to HTTPS, fail the render with a
-clear message rather than silently break the install.
+validateWebConfigFile. TLS / basic auth on /metrics is enabled by pointing
+config.webConfigSecret.name at a user-provided Secret holding the
+exporter-toolkit web config file (plus any certificate files it
+references); the chart mounts it read-only at the fixed path returned by
+hyperping-exporter.webConfigDir. A raw config.webConfigFile path is
+rejected because nothing would mount the file into the distroless image
+and the Pod would crash-loop. The tls and basicAuth switches only make
+sense with a Secret, so they are rejected without one.
 */}}
 {{- define "hyperping-exporter.validateWebConfigFile" -}}
+{{- $wc := .Values.config.webConfigSecret | default dict -}}
 {{- if .Values.config.webConfigFile -}}
-{{- fail "config.webConfigFile is not supported by this chart. Setting it would enable TLS in the binary, but the chart's livenessProbe / readinessProbe httpGet.scheme and the ServiceMonitor endpoint scheme are hardcoded to HTTP. Either run the binary without --web.config.file (recommended; let a sidecar / Service-level TLS handle ingress encryption) or wait for a future chart release that wires httpGet.scheme + ServiceMonitor scheme + tlsConfig together." -}}
+{{- fail "config.webConfigFile is not supported on its own: the file would not exist in the container. Put the web config (and any TLS certificate files it references) in a Secret and set config.webConfigSecret.name; the chart mounts it and passes --web.config.file." -}}
+{{- end -}}
+{{- if and (or $wc.tls $wc.basicAuth) (not $wc.name) -}}
+{{- fail "config.webConfigSecret.tls / config.webConfigSecret.basicAuth require config.webConfigSecret.name (the Secret holding the web config file)." -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+hyperping-exporter.webConfigDir: mount point of the web config Secret.
+Distinct from /etc/hyperping (projects volume). Web config files must
+reference certificate paths under this directory.
+*/}}
+{{- define "hyperping-exporter.webConfigDir" -}}
+/etc/hyperping-web
+{{- end -}}
+
+{{/*
+hyperping-exporter.probe: render a probe with the scheme the listener
+actually speaks. Input: dict "probe" <probe map> "tls" <bool> "basicAuth"
+<bool>. With basic auth the kubelet cannot authenticate an httpGet probe,
+so it is swapped for a tcpSocket probe on the same port (timings are
+kept). With TLS-only, httpGet.scheme defaults to HTTPS unless the
+operator set one explicitly. Probes without httpGet pass through.
+*/}}
+{{- define "hyperping-exporter.probe" -}}
+{{- $p := deepCopy .probe -}}
+{{- if hasKey $p "httpGet" -}}
+{{- if .basicAuth -}}
+{{- $_ := set $p "tcpSocket" (dict "port" $p.httpGet.port) -}}
+{{- $_ := unset $p "httpGet" -}}
+{{- else if and .tls (not (hasKey $p.httpGet "scheme")) -}}
+{{- $_ := set $p.httpGet "scheme" "HTTPS" -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $p -}}
+{{- end -}}
+
+{{/*
+validateOtlpHeaders. otlp.headers renders as a CLI argument (visible in
+the Pod spec and `ps`), so bearer tokens belong in otlp.headersSecretRef,
+which injects OTEL_EXPORTER_OTLP_HEADERS from a Secret. Setting both is
+ambiguous and aborts the render; a half-specified ref would produce an
+invalid secretKeyRef.
+*/}}
+{{- define "hyperping-exporter.validateOtlpHeaders" -}}
+{{- $otlp := .Values.otlp | default dict -}}
+{{- $ref := $otlp.headersSecretRef | default dict -}}
+{{- if or $ref.name $ref.key -}}
+{{- if not (and $ref.name $ref.key) -}}
+{{- fail "otlp.headersSecretRef requires both name and key." -}}
+{{- end -}}
+{{- if $otlp.headers -}}
+{{- fail "otlp.headers and otlp.headersSecretRef are mutually exclusive; keep the credentials in the Secret and unset otlp.headers." -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+validateExtraEnv. extraEnv must not redefine variables the chart manages,
+otherwise the effective value depends on list order.
+*/}}
+{{- define "hyperping-exporter.validateExtraEnv" -}}
+{{- $otlp := .Values.otlp | default dict -}}
+{{- $ref := $otlp.headersSecretRef | default dict -}}
+{{- $reserved := list "HYPERPING_API_KEY" -}}
+{{- if $ref.name -}}
+{{- $reserved = append $reserved "OTEL_EXPORTER_OTLP_HEADERS" -}}
+{{- end -}}
+{{- range .Values.extraEnv | default list -}}
+{{- if has .name $reserved -}}
+{{- fail (printf "extraEnv must not set %s: the chart manages it. Use the dedicated value (apiKey / existingSecret / otlp.headersSecretRef) instead." .name) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

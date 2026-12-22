@@ -7,9 +7,15 @@
 {{- include "hyperping-exporter.validateSecretSources" . -}}
 {{- include "hyperping-exporter.validateProjects" . -}}
 {{- include "hyperping-exporter.validateWebConfigFile" . -}}
+{{- include "hyperping-exporter.validateOtlpHeaders" . -}}
+{{- include "hyperping-exporter.validateExtraEnv" . -}}
 {{- include "hyperping-exporter.validateOtlpProtocol" . -}}
 {{- include "hyperping-exporter.validateOtlpInterval" . -}}
 {{- include "hyperping-exporter.validateDisableMetricsEndpoint" . -}}
+{{- $webCfg := .Values.config.webConfigSecret | default dict -}}
+{{- $apiKeyEnv := and (not .Values.config.projects) (gt (int (include "hyperping-exporter.secretSourceCount" .)) 0) -}}
+{{- $otlpHeadersRef := ((.Values.otlp | default dict).headersSecretRef | default dict) -}}
+{{- $needVolumes := or (.Values.tmpfs | default dict).enabled .Values.config.projects $webCfg.name -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,6 +40,9 @@ spec:
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .Values.service.port | quote }}
         prometheus.io/path: {{ .Values.config.metricsPath | quote }}
+        {{- if $webCfg.tls }}
+        prometheus.io/scheme: "https"
+        {{- end }}
         {{- end }}
         {{- if .Values.config.projects }}
         # checksum of the rendered projects.yaml so a chart upgrade that
@@ -66,16 +75,9 @@ spec:
             - {{ include "hyperping-exporter.arg" (list "--cache-ttl" .Values.config.cacheTTL) }}
             - {{ include "hyperping-exporter.arg" (list "--log-level" .Values.config.logLevel) }}
             - {{ include "hyperping-exporter.arg" (list "--log-format" .Values.config.logFormat) }}
-            {{- /*
-              config.webConfigFile (TLS mode) is currently gated off by
-              validateWebConfigFile (R10): the chart's probes and
-              ServiceMonitor hardcode HTTP, so enabling TLS would
-              produce a permanently-NotReady pod. The validator
-              fail()s before this template would render the arg. The
-              arg-rendering line stays out of the template until the
-              chart wires httpGet.scheme + ServiceMonitor scheme +
-              tlsConfig coherently.
-            */}}
+            {{- if $webCfg.name }}
+            - {{ include "hyperping-exporter.arg" (list "--web.config.file" (printf "%s/%s" (include "hyperping-exporter.webConfigDir" .) ($webCfg.key | default "web-config.yml"))) }}
+            {{- end }}
             {{- if .Values.config.namespace }}
             - {{ include "hyperping-exporter.arg" (list "--namespace" .Values.config.namespace) }}
             {{- end }}
@@ -109,13 +111,29 @@ spec:
             {{- if .Values.config.disableMetricsEndpoint }}
             - {{ include "hyperping-exporter.arg" (list "--disable-metrics-endpoint" .Values.config.disableMetricsEndpoint) }}
             {{- end }}
-          {{- if and (not .Values.config.projects) (gt (int (include "hyperping-exporter.secretSourceCount" .)) 0) }}
+          {{- if or $apiKeyEnv $otlpHeadersRef.name .Values.extraEnv }}
           env:
+            {{- if $apiKeyEnv }}
             - name: HYPERPING_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ include "hyperping-exporter.secretName" . }}
                   key: api-key
+            {{- end }}
+            {{- if $otlpHeadersRef.name }}
+            - name: OTEL_EXPORTER_OTLP_HEADERS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $otlpHeadersRef.name }}
+                  key: {{ $otlpHeadersRef.key }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- with .Values.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
           {{- end }}
           {{- if not .Values.config.disableMetricsEndpoint }}
           ports:
@@ -123,15 +141,15 @@ spec:
               containerPort: {{ .Values.service.port }}
               protocol: TCP
           livenessProbe:
-            {{- toYaml .Values.livenessProbe | nindent 12 }}
+            {{- include "hyperping-exporter.probe" (dict "probe" .Values.livenessProbe "tls" $webCfg.tls "basicAuth" $webCfg.basicAuth) | nindent 12 }}
           readinessProbe:
-            {{- toYaml .Values.readinessProbe | nindent 12 }}
+            {{- include "hyperping-exporter.probe" (dict "probe" .Values.readinessProbe "tls" $webCfg.tls "basicAuth" $webCfg.basicAuth) | nindent 12 }}
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
-          {{- if or (.Values.tmpfs | default dict).enabled .Values.config.projects }}
+          {{- if $needVolumes }}
           volumeMounts:
             {{- if (.Values.tmpfs | default dict).enabled }}
             - name: tmp
@@ -142,9 +160,19 @@ spec:
               mountPath: /etc/hyperping
               readOnly: true
             {{- end }}
+            {{- if $webCfg.name }}
+            - name: web-config
+              mountPath: {{ include "hyperping-exporter.webConfigDir" . }}
+              readOnly: true
+            {{- end }}
           {{- end }}
-      {{- if or (.Values.tmpfs | default dict).enabled .Values.config.projects }}
+      {{- if $needVolumes }}
       volumes:
+        {{- if $webCfg.name }}
+        - name: web-config
+          secret:
+            secretName: {{ $webCfg.name }}
+        {{- end }}
         {{- if (.Values.tmpfs | default dict).enabled }}
         - name: tmp
           emptyDir:

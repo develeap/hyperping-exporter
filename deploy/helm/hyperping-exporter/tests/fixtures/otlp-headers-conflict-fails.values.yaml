@@ -1,0 +1,8 @@
+config:
+  apiKey: x
+otlp:
+  endpoint: otel-collector.monitoring:4317
+  headers: "Authorization=Bearer tok"
+  headersSecretRef:
+    name: otlp-auth
+    key: headers
