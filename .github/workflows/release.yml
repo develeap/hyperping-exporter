@@ -10,6 +10,9 @@ permissions:
   id-token: write  # Required for cosign keyless signing
 
 env:
+  # Override by setting the DOCKER_IMAGE repository variable; the fallback is
+  # the currently published Docker Hub image.
+  DOCKER_IMAGE: ${{ vars.DOCKER_IMAGE || 'khaledsalhabdeveleap/hyperping-exporter' }}
   GHCR_IMAGE: ghcr.io/develeap/hyperping-exporter
 
 jobs:
@@ -19,6 +22,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      - name: Verify tag commit is reachable from origin/main
+        run: bash .github/scripts/verify-tag-on-main.sh
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -60,7 +66,7 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-          repository: ${{ vars.DOCKER_IMAGE }}
+          repository: ${{ env.DOCKER_IMAGE }}
           short-description: "Prometheus exporter for Hyperping: monitor status, SLA, outages, and health metrics"
           readme-filepath: ./README.docker.md
 
@@ -71,15 +77,13 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          DOCKER_IMAGE: ${{ vars.DOCKER_IMAGE }}
-          GHCR_IMAGE: ${{ env.GHCR_IMAGE }}
 
       - name: Sign Docker images with cosign (keyless)
         env:
           VERSION: ${{ github.ref_name }}
         run: |
           VERSION="${VERSION#v}"
-          for IMAGE in "${{ vars.DOCKER_IMAGE }}" "${{ env.GHCR_IMAGE }}"; do
+          for IMAGE in "${DOCKER_IMAGE}" "${GHCR_IMAGE}"; do
             DIGEST=$(docker buildx imagetools inspect "${IMAGE}:${VERSION}" --format '{{json .Manifest}}' | jq -r '.digest')
             cosign sign --yes "${IMAGE}@${DIGEST}"
           done

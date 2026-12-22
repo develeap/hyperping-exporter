@@ -1279,6 +1279,19 @@ def main() -> int:
     assert_fail("WC3", "web-config-tls-no-secret-fails.values.yaml",
                 "config.webConfigSecret.name")
 
+    # PER1 — single-key `config.periods` renders one comma-joined --periods arg.
+    rendered = helm_template("periods-single-key.values.yaml")
+    assert_eq(deployment_args(rendered),
+              BASELINE_ARGS + ["--periods=24h,7d,30d,90d"],
+              "PER1: config.periods renders --periods=<comma-joined>")
+    # PER2 — config.periods with config.projects would be ignored by the
+    # binary; the chart refuses instead of silently dropping the setting.
+    assert_fail(
+        "PER2",
+        "periods-with-projects-fails.values.yaml",
+        "config.periods",
+    )
+
     print("\nALL RENDER TESTS PASSED")
     return 0
 

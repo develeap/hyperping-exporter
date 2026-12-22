@@ -66,6 +66,7 @@ type config struct {
 	otlpInterval time.Duration
 	otlpInsecure bool
 
+	periods                string // raw --periods value (single-key mode); parsed into projects[0].Periods
 	disableMetricsEndpoint bool
 
 	// projects is the resolved list of per-project configurations. The
@@ -216,6 +217,27 @@ var allowedPeriods = map[string]struct{}{
 // 1.7.x for any pre-existing projects-file.
 var defaultPeriods = []string{"24h"}
 
+// defaultSingleKeyPeriods is the period set used in single-key mode when
+// --periods / HYPERPING_PERIODS is unset. It matches what the exporter
+// emitted before multi-period support (1.7.x hardcoded 24h + 7d + 30d), so
+// the 7d/30d SLA series and hyperping_tenant_health_score (which needs 30d
+// reports) are not silently lost on upgrade. projects-file mode keeps the
+// cheaper defaultPeriods because each entry opts in explicitly there.
+var defaultSingleKeyPeriods = []string{"24h", "7d", "30d"}
+
+// parsePeriodsList splits a comma-separated --periods value and validates it
+// through resolvePeriods. An empty value yields defaultSingleKeyPeriods.
+func parsePeriodsList(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return append([]string(nil), defaultSingleKeyPeriods...), nil
+	}
+	parts := strings.Split(raw, ",")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	return resolvePeriods(parts)
+}
+
 // resolvePeriods returns the effective periods slice for a project,
 // applying the default + validation policy:
 //
@@ -311,6 +333,7 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	flag.StringVar(&cfg.otlpHeaders, "otlp-headers", "", `Comma-separated key=value pairs for OTLP request headers (e.g. "Authorization=Bearer tok"). Env: OTEL_EXPORTER_OTLP_HEADERS.`)
 	flag.DurationVar(&cfg.otlpInterval, "otlp-interval", 60*time.Second, "OTLP push interval.")
 	flag.BoolVar(&cfg.otlpInsecure, "otlp-insecure", false, "Disable TLS for OTLP transport (dev/localhost only). Env: OTEL_EXPORTER_OTLP_INSECURE.")
+	flag.StringVar(&cfg.periods, "periods", "", `Comma-separated SLA report windows for single-key mode (allowed: 24h,7d,30d,90d,365d; default "24h,7d,30d"). hyperping_tenant_health_score requires 30d. Not valid with --projects-file (set periods per project). Env: HYPERPING_PERIODS.`)
 	flag.BoolVar(&cfg.disableMetricsEndpoint, "disable-metrics-endpoint", false, "Skip the Prometheus HTTP metrics endpoint entirely. Requires --otlp-endpoint. Env: HYPERPING_DISABLE_METRICS_ENDPOINT.")
 	flag.Parse()
 
@@ -331,6 +354,9 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	}
 	if !cfg.otlpInsecure && os.Getenv("OTEL_EXPORTER_OTLP_INSECURE") == "true" {
 		cfg.otlpInsecure = true
+	}
+	if cfg.periods == "" {
+		cfg.periods = os.Getenv("HYPERPING_PERIODS")
 	}
 	envDisable := os.Getenv("HYPERPING_DISABLE_METRICS_ENDPOINT")
 	if !cfg.disableMetricsEndpoint && (envDisable == "true" || envDisable == "1") {
@@ -436,6 +462,10 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	//   2. Legacy single-key path: synthesise one project with ID="default"
 	//      so downstream code always iterates a non-empty list.
 	if cfg.projectsFile != "" {
+		if cfg.periods != "" {
+			_, _ = fmt.Fprintln(stderr, "error: --periods/HYPERPING_PERIODS cannot be combined with --projects-file (set `periods` on each project entry)")
+			return cfg, false
+		}
 		projects, err := loadProjectsFile(cfg.projectsFile, cfg.mcpURL, cfg.excludeNamePattern, cfg.excludeNameRx, stderr)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -443,11 +473,11 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 		}
 		cfg.projects = projects
 	} else {
-		// resolvePeriods cannot error on the empty-input branch so the
-		// _ return is safe; we still call it for symmetry with the
-		// projects-file path so the single-key default is sourced from
-		// the same package-level constant.
-		legacyPeriods, _ := resolvePeriods(nil)
+		legacyPeriods, err := parsePeriodsList(cfg.periods)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: --periods: %v\n", err)
+			return cfg, false
+		}
 		cfg.projects = []projectConfig{{
 			ID:                 "default",
 			APIKey:             cfg.apiKey,

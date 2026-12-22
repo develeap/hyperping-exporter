@@ -114,6 +114,13 @@ config:
   # `--set-file config.excludeNamePattern=path/to/regex.txt` (where the file
   # contains the regex literally, no quoting).
   excludeNamePattern: ""
+  # Optional (single-key mode only): SLA report windows to emit. Allowed:
+  # "24h", "7d", "30d", "90d", "365d". Empty (default) lets the binary use
+  # ["24h", "7d", "30d"]. hyperping_tenant_health_score needs "30d"; the 7d
+  # SLA alert/dashboards need "7d". Setting this together with
+  # config.projects aborts the render (set `periods` per project there).
+  #   periods: ["24h", "7d", "30d"]
+  periods: []
   # Optional: custom Hyperping MCP server URL. The binary validates the scheme
   # (must start with `https://` or `http://localhost`) at startup; the chart
   # passes the value through unchanged. Leave empty to use the official

@@ -2,28 +2,14 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'deploy/grafana/**'
-      - 'deploy/helm/**'
-      - 'deploy/k8s/**'
-      - 'LICENSE'
-      - 'CHANGELOG.md'
-      - '.github/workflows/helm-ci.yml'
   pull_request:
     branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'deploy/grafana/**'
-      - 'deploy/helm/**'
-      - 'deploy/k8s/**'
-      - 'LICENSE'
-      - 'CHANGELOG.md'
-      - '.github/workflows/helm-ci.yml'
 
 permissions:
   contents: read
 
+# No paths filter: the required status checks must report on every PR, or a
+# docs-only or Helm-only change could never satisfy branch protection.
 jobs:
   verify:
     name: Verify module
@@ -171,12 +157,12 @@ jobs:
           CGO_ENABLED: "0"
         run: go build -trimpath -ldflags="-s -w" -o /dev/null .
 
+  # The job name is the required "Docker build" status check. It reports as a
+  # regular check run, which (unlike a commit status posted with GITHUB_TOKEN)
+  # also works on pull requests from forks.
   docker:
-    name: Docker build & scan
+    name: Docker build
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      statuses: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -196,12 +182,46 @@ jobs:
           exit-code: 1
           severity: CRITICAL,HIGH
           format: table
-      - name: Report Docker build status
-        if: always()
+
+  workflows:
+    name: Workflow checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+      - name: actionlint
         run: |
-          gh api repos/${{ github.repository }}/statuses/${{ github.sha }} \
-            -f state=${{ job.status == 'success' && 'success' || 'failure' }} \
-            -f context="Docker build" \
-            -f description="Docker build & scan ${{ job.status }}"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint -shellcheck= -pyflakes=
+      - name: Release workflow checks
+        run: bash .github/scripts/release_workflow_test.sh
+
+  # Exercises the release path (config validation plus a full snapshot build
+  # and archive) on every PR so a broken .goreleaser.yml is found before a tag
+  # is pushed. Snapshot mode never publishes, signs or pushes anything; the
+  # Docker and SBOM stages are skipped because they need registry credentials
+  # and syft, and the docker job above already builds the image.
+  release-dry-run:
+    name: Release dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.12'
+          cache: true
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: check
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: release --snapshot --clean --skip=docker,sbom

@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       KUBECONFORM_VERSION: v0.7.0
+      KUBECONFORM_SHA256: c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3  # kubeconform-linux-amd64.tar.gz
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Helm
@@ -45,8 +46,11 @@ jobs:
         run: python3 deploy/helm/hyperping-exporter/tests/render_test.py
       - name: Install kubeconform
         run: |
-          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
-            | tar -xz -C /usr/local/bin kubeconform
+          set -euo pipefail
+          curl -fsSL -o kubeconform.tar.gz "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          echo "${KUBECONFORM_SHA256}  kubeconform.tar.gz" | sha256sum -c -
+          sudo tar -xz -C /usr/local/bin -f kubeconform.tar.gz kubeconform
+          rm kubeconform.tar.gz
           kubeconform -v
       - name: Kubeconform schema validation
         run: make helm-kubeconform
@@ -58,10 +62,12 @@ jobs:
           # Export anchors into the job env so subsequent steps (kind
           # cluster, audit, teardown) read the same SSOT value rather
           # than re-spelling literals (Contract C5.1 / R3).
-          echo "KIND_CLUSTER_NAME=${KIND_CLUSTER_NAME}" >> "$GITHUB_ENV"
-          echo "TEST_NAMESPACE=${TEST_NAMESPACE}"       >> "$GITHUB_ENV"
-          echo "TEST_RELEASE_NAME=${TEST_RELEASE_NAME}" >> "$GITHUB_ENV"
-          echo "LIVE_BOOT_IMAGE=${LIVE_BOOT_IMAGE}"     >> "$GITHUB_ENV"
+          {
+            echo "KIND_CLUSTER_NAME=${KIND_CLUSTER_NAME}"
+            echo "TEST_NAMESPACE=${TEST_NAMESPACE}"
+            echo "TEST_RELEASE_NAME=${TEST_RELEASE_NAME}"
+            echo "LIVE_BOOT_IMAGE=${LIVE_BOOT_IMAGE}"
+          } >> "$GITHUB_ENV"
           KINDEST_VERSION=$(tr -d '[:space:]' < deploy/helm/hyperping-exporter/tests/artifacts/kindest-version.txt)
           KINDEST_DIGEST=$(tr -d '[:space:]' < deploy/helm/hyperping-exporter/tests/artifacts/kindest-digest.txt)
           ABSPATH=$(cd deploy/helm/hyperping-exporter/tests/kind-pss-config && pwd)
