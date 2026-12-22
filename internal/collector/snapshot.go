@@ -9,8 +9,8 @@ import (
 	hyperping "github.com/hyperping/hyperping-go"
 )
 
-// SanitizeURL strips query parameters and fragments from raw, matching the
-// Prometheus-path label sanitization used to keep URL cardinality bounded.
+// SanitizeURL strips userinfo, query parameters and fragments from raw and
+// caps its length, matching the Prometheus-path label sanitization.
 // Exported for use by bridge consumers outside this package.
 func SanitizeURL(raw string) string { return sanitizeURL(raw) }
 
@@ -56,6 +56,10 @@ type Snapshot struct {
 	// seconds elapsed since the last successful refresh for that tier. Absent
 	// key means the tier has not completed a successful refresh yet.
 	DataAges map[string]float64
+	// Periods is the collector's configured SLA report windows. Consumers use
+	// it to fan the warm/cold DataAges entries out per period, matching the
+	// Prometheus data_age_seconds series.
+	Periods []string
 	// ExcludedCount is the number of monitors filtered out by the
 	// --exclude-name-pattern on the last cache refresh.
 	ExcludedCount int
@@ -82,7 +86,9 @@ type Snapshot struct {
 // the internal cache; callers must not mutate it.
 func (c *Collector) TakeSnapshot() Snapshot {
 	if c.cacheMode == CacheModeTiered && c.tiered != nil {
-		return snapshotFromInternal(c.tiered.buildCollectorSnapshot())
+		snap := snapshotFromInternal(c.tiered.buildCollectorSnapshot())
+		snap.Periods = append([]string(nil), c.periods...)
+		return snap
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -129,6 +135,7 @@ func (c *Collector) TakeSnapshot() Snapshot {
 		AnomalyScoreIndex:      anomScoreIdx,
 		TotalAlerts:            c.totalAlerts,
 		DataAges:               dataAges,
+		Periods:                append([]string(nil), c.periods...),
 		ExcludedCount:          c.excludedCount,
 		ScrapeOK:               c.lastScrapeOK,
 	}

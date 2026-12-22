@@ -535,3 +535,47 @@ func TestBridge_MultiProject(t *testing.T) {
 	assert.True(t, seenProjects["prod"], "expected project=prod in attributes")
 	assert.True(t, seenProjects["staging"], "expected project=staging in attributes")
 }
+
+// TestBridge_DataAgeCarriesPeriodLabel verifies the OTLP data_age series
+// matches the Prometheus series shape: hot carries period="", warm and cold
+// fan out one series per configured period mapped to that tier.
+func TestBridge_DataAgeCarriesPeriodLabel(t *testing.T) {
+	snap := collector.Snapshot{
+		Periods:  []string{"24h", "7d", "30d"},
+		DataAges: map[string]float64{"hot": 1.0, "warm": 2.0, "cold": 3.0},
+	}
+	rm := bridgeFixture(t, []otelpush.CollectorSource{&fakeSource{snap: snap, project: "p"}}, "hyperping")
+
+	m := findMetric(rm, "hyperping_data_age_seconds")
+	require.NotNil(t, m)
+	g, ok := m.Data.(metricdata.Gauge[float64])
+	require.True(t, ok)
+
+	got := map[string]float64{}
+	for _, dp := range g.DataPoints {
+		tier, _ := dp.Attributes.Value("tier")
+		period, hasPeriod := dp.Attributes.Value("period")
+		require.True(t, hasPeriod, "every data_age point must carry a period attribute")
+		got[tier.AsString()+"/"+period.AsString()] = dp.Value
+	}
+	assert.Equal(t, map[string]float64{
+		"hot/":     1.0,
+		"warm/24h": 2.0,
+		"cold/7d":  3.0,
+		"cold/30d": 3.0,
+	}, got)
+}
+
+func TestBridge_URLAttributeStripsUserinfo(t *testing.T) {
+	snap := collector.Snapshot{
+		Monitors: []hyperping.Monitor{{UUID: "m1", Name: "Prod/web", Status: "up", URL: "https://user:pw@example.com/x?token=1"}},
+	}
+	rm := bridgeFixture(t, []otelpush.CollectorSource{&fakeSource{snap: snap, project: "p"}}, "hyperping")
+	m := findMetric(rm, "hyperping_monitor_info")
+	require.NotNil(t, m)
+	g := m.Data.(metricdata.Gauge[float64])
+	require.Len(t, g.DataPoints, 1)
+	v, ok := g.DataPoints[0].Attributes.Value("url")
+	require.True(t, ok)
+	assert.Equal(t, "https://example.com/x", v.AsString())
+}

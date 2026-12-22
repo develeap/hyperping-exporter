@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
@@ -307,7 +308,7 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	flag.StringVar(&cfg.excludeNamePattern, "exclude-name-pattern", "", "RE2 regex; monitors whose name matches are excluded from all metrics and tenant aggregates")
 	flag.StringVar(&cfg.projectsFile, "projects-file", "", "Path to a YAML list of {id, apiKey|apiKeyFile, mcpUrl?, excludeNamePattern?} entries. Mutually exclusive with --api-key/--api-key-file/HYPERPING_API_KEY. Env: HYPERPING_PROJECTS_FILE.")
 	flag.StringVar(&cfg.otlpEndpoint, "otlp-endpoint", "", `OTLP collector endpoint (e.g. localhost:4317). When set, metrics are pushed via OTLP in addition to /metrics. Env: OTEL_EXPORTER_OTLP_ENDPOINT.`)
-	flag.StringVar(&cfg.otlpProtocol, "otlp-protocol", "grpc", `OTLP transport protocol: "grpc" (default) or "http". Env: OTEL_EXPORTER_OTLP_PROTOCOL.`)
+	flag.StringVar(&cfg.otlpProtocol, "otlp-protocol", "grpc", `OTLP transport protocol: "grpc" (default), "http" or "http/protobuf" (alias of http). Env: OTEL_EXPORTER_OTLP_PROTOCOL.`)
 	flag.StringVar(&cfg.otlpHeaders, "otlp-headers", "", `Comma-separated key=value pairs for OTLP request headers (e.g. "Authorization=Bearer tok"). Env: OTEL_EXPORTER_OTLP_HEADERS.`)
 	flag.DurationVar(&cfg.otlpInterval, "otlp-interval", 60*time.Second, "OTLP push interval.")
 	flag.BoolVar(&cfg.otlpInsecure, "otlp-insecure", false, "Disable TLS for OTLP transport (dev/localhost only). Env: OTEL_EXPORTER_OTLP_INSECURE.")
@@ -325,6 +326,11 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	}
 	if cfg.otlpProtocol == "grpc" && os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL") != "" {
 		cfg.otlpProtocol = os.Getenv("OTEL_EXPORTER_OTLP_PROTOCOL")
+	}
+	// Prefer the metrics-specific variable, per the OTel spec. Headers
+	// usually carry credentials, so the env route keeps them off the CLI.
+	if cfg.otlpHeaders == "" {
+		cfg.otlpHeaders = os.Getenv("OTEL_EXPORTER_OTLP_METRICS_HEADERS")
 	}
 	if cfg.otlpHeaders == "" {
 		cfg.otlpHeaders = os.Getenv("OTEL_EXPORTER_OTLP_HEADERS")
@@ -393,10 +399,15 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 		return cfg, false
 	}
 	if cfg.mcpURL != "" {
-		if !strings.HasPrefix(cfg.mcpURL, "https://") && !strings.HasPrefix(cfg.mcpURL, "http://localhost") {
+		if !isAllowedMCPURL(cfg.mcpURL) {
 			_, _ = fmt.Fprintf(stderr, "error: invalid mcp-url %q: must start with \"https://\" (or \"http://localhost\" for dev)\n", cfg.mcpURL)
 			return cfg, false
 		}
+	}
+	// time.NewTicker panics on non-positive durations; fail at boot instead.
+	if cfg.cacheTTL <= 0 {
+		_, _ = fmt.Fprintf(stderr, "error: invalid --cache-ttl %s: must be > 0\n", cfg.cacheTTL)
+		return cfg, false
 	}
 	// Validate --cache-mode (case-insensitive) so an unrecognised value
 	// fails fast at boot rather than silently falling back to one of the
@@ -408,6 +419,17 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 		_, _ = fmt.Fprintf(stderr, "error: invalid --cache-mode %q: must be \"legacy\" or \"tiered\"\n", cfg.cacheMode)
 		return cfg, false
 	}
+	if cfg.cacheMode == "tiered" {
+		for _, t := range []struct {
+			flag string
+			ttl  time.Duration
+		}{{"--hot-ttl", cfg.hotTTL}, {"--warm-ttl", cfg.warmTTL}, {"--cold-ttl", cfg.coldTTL}} {
+			if t.ttl <= 0 {
+				_, _ = fmt.Fprintf(stderr, "error: invalid %s %s: must be > 0\n", t.flag, t.ttl)
+				return cfg, false
+			}
+		}
+	}
 	if cfg.excludeNamePattern != "" {
 		rx, err := regexp.Compile(cfg.excludeNamePattern)
 		if err != nil {
@@ -418,10 +440,12 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	}
 	if cfg.otlpEndpoint != "" {
 		switch strings.ToLower(cfg.otlpProtocol) {
-		case "grpc", "http":
-			cfg.otlpProtocol = strings.ToLower(cfg.otlpProtocol)
+		case "grpc":
+			cfg.otlpProtocol = "grpc"
+		case "http", "http/protobuf":
+			cfg.otlpProtocol = "http"
 		default:
-			_, _ = fmt.Fprintf(stderr, "error: invalid --otlp-protocol %q: must be \"grpc\" or \"http\"\n", cfg.otlpProtocol)
+			_, _ = fmt.Fprintf(stderr, "error: invalid --otlp-protocol %q: must be \"grpc\", \"http\" or \"http/protobuf\"\n", cfg.otlpProtocol)
 			return cfg, false
 		}
 	}
@@ -541,7 +565,7 @@ func loadProjectsFile(path, globalMCPURL, globalExcludeNamePattern string, globa
 		// or http://localhost so the per-project path cannot bypass the
 		// defence already in place for the global flag.
 		if p.MCPURL != "" {
-			if !strings.HasPrefix(p.MCPURL, "https://") && !strings.HasPrefix(p.MCPURL, "http://localhost") {
+			if !isAllowedMCPURL(p.MCPURL) {
 				return nil, fmt.Errorf("--projects-file: project %q invalid mcpUrl %q: must start with \"https://\" (or \"http://localhost\" for dev)", p.ID, p.MCPURL)
 			}
 		}
@@ -660,6 +684,23 @@ func sanitizeArgs(args []string, secret string) []string {
 		}
 	}
 	return args
+}
+
+// isAllowedMCPURL reports whether raw is an https URL with a host, or an
+// http URL whose hostname is exactly "localhost" (dev). A prefix check would
+// accept http://localhost.evil.com and send the API key over plaintext.
+func isAllowedMCPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	switch u.Scheme {
+	case "https":
+		return u.Hostname() != ""
+	case "http":
+		return u.Hostname() == "localhost"
+	}
+	return false
 }
 
 var reNamespace = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
@@ -1230,7 +1271,7 @@ func logDeadPeriods(cfg config, logger *slog.Logger) {
 // "present == 1" rather than a bimodal 0/1 gauge.
 func registerTierDisabledMetric(registry *prometheus.Registry, cfg config) {
 	desc := prometheus.NewDesc(
-		"hyperping_exporter_tier_disabled",
+		cfg.namespace+"_exporter_tier_disabled",
 		"1 for each (project, tier) pair where the operator has explicitly disabled the tier in projects-file. Absent (no series) when the tier is enabled. Distinguishes \"no data because disabled\" from \"no data because broken\" for dashboards/alerts.",
 		[]string{"project", "tier"}, nil,
 	)
