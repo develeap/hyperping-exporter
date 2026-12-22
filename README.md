@@ -79,6 +79,8 @@ helm install hyperping-exporter develeap/hyperping-exporter \
 | `otlp.interval` | `"60s"` | Push interval (quoted Go duration). Env: none (use `otlp.interval`). |
 | `otlp.insecure` | `false` | Disable TLS (dev/localhost only). Env: `OTEL_EXPORTER_OTLP_INSECURE`. |
 
+**Push-only exports** — with `config.disableMetricsEndpoint=true` (`--disable-metrics-endpoint`) the OTLP stream carries the monitor, SLA, report and tenant metrics plus `hyperping_client_api_call_duration_seconds`, `hyperping_client_retry_total`, `hyperping_client_circuit_breaker_state`, `hyperping_mcp_initialize_total`, `hyperping_mcp_session_lost_total`, `hyperping_mcp_call_rate_limited_total`, `hyperping_mcp_partial_refresh_total`, `hyperping_build_info`, `hyperping_project_ready` and `hyperping_exporter_tier_disabled`, with the same names and labels as `/metrics`. Counters are cumulative sums and the client histogram keeps its buckets. `process_*` and `go_*` are intentionally not exported. A receiver that translates Prometheus names may add unit or `_total` suffixes.
+
 Keep bearer tokens out of the Pod spec by storing them in a Secret:
 
 ```bash
@@ -144,7 +146,7 @@ All flags can also be set via environment variables.
 | `--periods` | `HYPERPING_PERIODS` | `24h,7d,30d` | Single-key mode only. Comma-separated SLA report windows (`24h`, `7d`, `30d`, `90d`, `365d`). `hyperping_tenant_health_score` requires `30d`; narrowing the list drops the series that depend on the removed windows. Rejected together with `--projects-file` (set `periods` per project there). Helm: `config.periods`. |
 | `--projects-file` | `HYPERPING_PROJECTS_FILE` | *(none)* | Path to a YAML list of `{id, apiKey\|apiKeyFile, mcpUrl?, excludeNamePattern?}` entries. Mutually exclusive with `--api-key` / `--api-key-file` / `HYPERPING_API_KEY`. Enables multi-project mode: every metric series carries a `project` constLabel set to the entry's `id`. See the [Multi-project deployments](#multi-project-deployments) section. |
 | `--web.config.file` | `(flag only)` | *(none)* | Path to web config file for TLS / basic auth. See [exporter-toolkit web-configuration](https://github.com/prometheus/exporter-toolkit/blob/master/docs/web-configuration.md). |
-| `--disable-metrics-endpoint` | `HYPERPING_DISABLE_METRICS_ENDPOINT` | `false` | Skip the HTTP server entirely (push-only mode). Requires `--otlp-endpoint`. Suppresses `/metrics`, `/healthz`, `/readyz`. The chart also suppresses ports, probes, and Service. See the push-only mode section above for probe strategy guidance. Push-only mode exports the monitor, SLA, report and tenant metrics but not the API-client and MCP internal metrics, `build_info` or `project_ready`, which exist only on `/metrics`. |
+| `--disable-metrics-endpoint` | `HYPERPING_DISABLE_METRICS_ENDPOINT` | `false` | Skip the HTTP server entirely (push-only mode). Requires `--otlp-endpoint`. Suppresses `/metrics`, `/healthz`, `/readyz`. The chart also suppresses ports, probes, and Service. See the push-only mode section above for probe strategy guidance. Push-only mode exports the monitor, SLA, report and tenant metrics plus the API-client and MCP internal metrics, `build_info`, `project_ready` and `exporter_tier_disabled`, with the same names and labels as `/metrics`. `process_*` and `go_*` runtime metrics are intentionally not exported. |
 
 > Only `HYPERPING_API_KEY` is read from the environment by default;
 > all other options use CLI flags, which map cleanly to Docker `command:`

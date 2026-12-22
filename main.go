@@ -335,7 +335,7 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	flag.DurationVar(&cfg.otlpInterval, "otlp-interval", 60*time.Second, "OTLP push interval.")
 	flag.BoolVar(&cfg.otlpInsecure, "otlp-insecure", false, "Disable TLS for OTLP transport (dev/localhost only). Env: OTEL_EXPORTER_OTLP_INSECURE.")
 	flag.StringVar(&cfg.periods, "periods", "", `Comma-separated SLA report windows for single-key mode (allowed: 24h,7d,30d,90d,365d; default "24h,7d,30d"). hyperping_tenant_health_score requires 30d. Not valid with --projects-file (set periods per project). Env: HYPERPING_PERIODS.`)
-	flag.BoolVar(&cfg.disableMetricsEndpoint, "disable-metrics-endpoint", false, "Skip the Prometheus HTTP metrics endpoint entirely. Requires --otlp-endpoint. Push-only mode does not export client/MCP internals, build_info or project_ready. Env: HYPERPING_DISABLE_METRICS_ENDPOINT.")
+	flag.BoolVar(&cfg.disableMetricsEndpoint, "disable-metrics-endpoint", false, "Skip the Prometheus HTTP metrics endpoint entirely. Requires --otlp-endpoint. Push-only mode exports the monitor metrics plus API-client and MCP internals, build_info, project_ready and exporter_tier_disabled over OTLP; process_* and go_* are not exported. Env: HYPERPING_DISABLE_METRICS_ENDPOINT.")
 	flag.Parse()
 
 	// HYPERPING_PROJECTS_FILE env fallback (mirrors --api-key/HYPERPING_API_KEY pattern).
@@ -761,6 +761,12 @@ func newBaseRegistry(namespace string) *prometheus.Registry {
 	registry.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	registry.MustRegister(collectors.NewGoCollector())
 
+	registerBuildInfo(registry, namespace)
+	return registry
+}
+
+// registerBuildInfo registers the <namespace>_build_info gauge.
+func registerBuildInfo(registry *prometheus.Registry, namespace string) {
 	buildInfo := prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: namespace,
 		Name:      "build_info",
@@ -768,7 +774,24 @@ func newBaseRegistry(namespace string) *prometheus.Registry {
 	}, []string{"version", "revision", "goversion"})
 	buildInfo.WithLabelValues(version, revision, runtime.Version()).Set(1)
 	registry.MustRegister(buildInfo)
-	return registry
+}
+
+// buildPushRegistry builds the collectors for push-only mode together with the
+// registry exported over OTLP. It holds the API-client and MCP internals,
+// build_info, project_ready and tier_disabled. The Collectors are deliberately
+// not registered: their snapshot metrics are already bridged as OTLP gauges
+// and registering them would export every one twice. process_* and go_* are
+// intentionally omitted.
+func buildPushRegistry(cfg config, logger *slog.Logger) (*prometheus.Registry, []*collector.Collector, error) {
+	registry := prometheus.NewRegistry()
+	collectors, err := buildCollectors(cfg, registry, logger)
+	if err != nil {
+		return nil, nil, err
+	}
+	registerBuildInfo(registry, cfg.namespace)
+	registerProjectReadyGauge(registry, cfg.namespace, collectors)
+	registerTierDisabledMetric(registry, cfg)
+	return registry, collectors, nil
 }
 
 // maybeWarnUnauthenticatedBind emits a single warning at startup when the
@@ -978,16 +1001,18 @@ func run() int {
 		)
 	}
 
-	// In push-only mode, a throwaway registry absorbs client/MCP internal
-	// metrics from buildCollectors so no HTTP server is needed.
+	// In push-only mode the registry is not served over HTTP; it is gathered
+	// by the OTLP pusher so client/MCP internals, build_info, project_ready
+	// and tier_disabled reach the collector too.
 	var registry *prometheus.Registry
+	var collectors []*collector.Collector
+	var err error
 	if cfg.disableMetricsEndpoint {
-		registry = prometheus.NewRegistry()
+		registry, collectors, err = buildPushRegistry(cfg, logger)
 	} else {
 		registry = newBaseRegistry(cfg.namespace)
+		collectors, err = buildCollectors(cfg, registry, logger)
 	}
-
-	collectors, err := buildCollectors(cfg, registry, logger)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: build collectors: %v\n", err)
 		return 1
@@ -1010,6 +1035,9 @@ func run() int {
 			Interval:  cfg.otlpInterval,
 			Insecure:  cfg.otlpInsecure,
 			Namespace: cfg.namespace,
+		}
+		if cfg.disableMetricsEndpoint {
+			otelCfg.Gatherer = registry
 		}
 		pusher, err := otelpush.NewPusher(ctx, otelCfg, collectors)
 		if err != nil {

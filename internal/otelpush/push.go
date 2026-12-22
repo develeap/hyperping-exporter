@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -40,6 +41,10 @@ type Config struct {
 	// Namespace is the metric name prefix, e.g. "hyperping". It is used as
 	// both the OTel instrumentation scope name and the metric name prefix.
 	Namespace string
+	// Gatherer, when non-nil, is gathered on every export and its metric
+	// families are exported alongside the collector snapshot gauges (see
+	// NewPromProducer). Nil keeps the snapshot-only behaviour.
+	Gatherer prometheus.Gatherer
 }
 
 // CollectorSource is the interface the bridge uses to read per-collector
@@ -81,7 +86,11 @@ func newPusher(ctx context.Context, cfg Config, sources []CollectorSource) (*Pus
 		interval = 60 * time.Second
 	}
 
-	reader := sdkmetric.NewPeriodicReader(exp, sdkmetric.WithInterval(interval))
+	readerOpts := []sdkmetric.PeriodicReaderOption{sdkmetric.WithInterval(interval)}
+	if cfg.Gatherer != nil {
+		readerOpts = append(readerOpts, sdkmetric.WithProducer(NewPromProducer(cfg.Gatherer)))
+	}
+	reader := sdkmetric.NewPeriodicReader(exp, readerOpts...)
 	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 
 	if err := RegisterBridgeCallbacks(provider, sources, cfg.Namespace); err != nil {
