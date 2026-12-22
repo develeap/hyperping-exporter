@@ -2,8 +2,30 @@ apiVersion: v1
 entries:
   hyperping-exporter:
   - apiVersion: v2
+    appVersion: 1.9.0
+    created: "2026-12-22T10:43:16.560487137Z"
+    description: Prometheus exporter for the Hyperping monitoring service
+    digest: 27b0d8fc643f26868e37067218d60fabf7855a65c1803fe9018714b96101b014
+    keywords:
+    - prometheus
+    - hyperping
+    - monitoring
+    - exporter
+    - observability
+    maintainers:
+    - email: team@develeap.com
+      name: Develeap
+      url: https://github.com/develeap
+    name: hyperping-exporter
+    sources:
+    - https://github.com/develeap/hyperping-exporter
+    type: application
+    urls:
+    - https://develeap.github.io/hyperping-exporter/hyperping-exporter-1.9.0.tgz
+    version: 1.9.0
+  - apiVersion: v2
     appVersion: 1.8.2
-    created: "2026-12-20T14:27:25.82757659Z"
+    created: "2026-12-22T10:43:16.558507273Z"
     description: Prometheus exporter for the Hyperping monitoring service
     digest: 54f72a541e9014c82a5930cd4e5969bb360ce6b714d0fa941c2e831cec3cce9f
     keywords:
@@ -25,7 +47,7 @@ entries:
     version: 1.8.2
   - apiVersion: v2
     appVersion: 1.8.1
-    created: "2026-12-20T14:27:25.826951026Z"
+    created: "2026-12-22T10:43:16.556720765Z"
     description: Prometheus exporter for the Hyperping monitoring service
     digest: a9c2ef23c07f14e54958b210ef069ceb6a4f7b631943bcbec454c85f3738d6eb
     keywords:
@@ -47,7 +69,7 @@ entries:
     version: 1.8.1
   - apiVersion: v2
     appVersion: 1.8.0
-    created: "2026-12-20T14:27:25.826340013Z"
+    created: "2026-12-22T10:43:16.554547007Z"
     description: Prometheus exporter for the Hyperping monitoring service
     digest: 5a39d6819aed763ef4068ab8d4526ef992ec5bcd297ec357470acc2283d2a0a5
     keywords:
@@ -69,7 +91,7 @@ entries:
     version: 1.8.0
   - apiVersion: v2
     appVersion: 1.7.0
-    created: "2026-12-20T14:27:25.825647659Z"
+    created: "2026-12-22T10:43:16.552804054Z"
     description: Prometheus exporter for the Hyperping monitoring service
     digest: 2a2d77b3f9b1ae6d1a48108fbdca87f2ce51703984afd8ec7e35b92fccb8be4d
     keywords:
@@ -91,7 +113,7 @@ entries:
     version: 1.6.0
   - apiVersion: v2
     appVersion: 1.5.1
-    created: "2026-12-20T14:27:25.824977577Z"
+    created: "2026-12-22T10:43:16.551876715Z"
     description: Prometheus exporter for the Hyperping monitoring service
     digest: 357f0d7e317d46f9f4e7206a099d1d7deb8148c784c088fda1b74f45144e4db5
     keywords:
@@ -113,7 +135,7 @@ entries:
     version: 1.5.4
   - apiVersion: v2
     appVersion: 1.5.0
-    created: "2026-12-20T14:27:25.823662853Z"
+    created: "2026-12-22T10:43:16.551052018Z"
     description: Prometheus exporter for the Hyperping monitoring service
     digest: 4a9db5fbe454a13cec4ac50e643e03dc245be8b62a3d80194ecd64efcc538d3a
     keywords:
@@ -135,7 +157,7 @@ entries:
     version: 1.5.3
   - apiVersion: v2
     appVersion: 1.4.2
-    created: "2026-12-20T14:27:25.82304508Z"
+    created: "2026-12-22T10:43:16.550240742Z"
     description: Prometheus exporter for the Hyperping monitoring service
     digest: e24aeeeb55e732b75c1fd943b8f716705ccc8f3b2a24861511422b3e0ccdb95d
     keywords:
@@ -157,7 +179,7 @@ entries:
     version: 1.5.2
   - apiVersion: v2
     appVersion: 1.4.1
-    created: "2026-12-20T14:27:25.822461949Z"
+    created: "2026-12-22T10:43:16.54935241Z"
     description: Prometheus exporter for the Hyperping monitoring service
     digest: f018a7ef5c716a1fb650a5c1a38878d41aeb54833c1a9882df9dfd24653f8a78
     keywords:
@@ -179,7 +201,7 @@ entries:
     version: 1.5.1
   - apiVersion: v2
     appVersion: 1.4.1
-    created: "2026-12-20T14:27:25.821851647Z"
+    created: "2026-12-22T10:43:16.548590537Z"
     description: Prometheus exporter for the Hyperping monitoring service
     digest: 6c35bd433c8bf0c4ea6171741797acc20bd375fa0308991bfe5a3a03f5a6e763
     keywords:
@@ -199,4 +221,4 @@ entries:
     urls:
     - https://develeap.github.io/hyperping-exporter/hyperping-exporter-1.5.0.tgz
     version: 1.5.0
-generated: "2026-12-20T14:27:25.821094676Z"
+generated: "2026-12-22T10:43:16.547575237Z"
