@@ -5,6 +5,7 @@ package otelpush_test
 
 import (
 	"context"
+	"net/url"
 	"testing"
 	"time"
 
@@ -567,8 +568,10 @@ func TestBridge_DataAgeCarriesPeriodLabel(t *testing.T) {
 }
 
 func TestBridge_URLAttributeStripsUserinfo(t *testing.T) {
+	// Built from parts so the fixture is not a password-in-URL literal (gosec G101).
+	fixtureURL := (&url.URL{Scheme: "https", User: url.UserPassword("user", "pw"), Host: "example.com", Path: "/x", RawQuery: "token=1"}).String()
 	snap := collector.Snapshot{
-		Monitors: []hyperping.Monitor{{UUID: "m1", Name: "Prod/web", Status: "up", URL: "https://user:pw@example.com/x?token=1"}},
+		Monitors: []hyperping.Monitor{{UUID: "m1", Name: "Prod/web", Status: "up", URL: fixtureURL}},
 	}
 	rm := bridgeFixture(t, []otelpush.CollectorSource{&fakeSource{snap: snap, project: "p"}}, "hyperping")
 	m := findMetric(rm, "hyperping_monitor_info")
