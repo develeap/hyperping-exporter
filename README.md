@@ -451,7 +451,7 @@ that treated MTTA series as always-present should switch to
 | `hyperping_monitors` | Gauge | Visible monitors (post `--exclude-name-pattern`). | |
 | `hyperping_excluded_monitors` | Gauge | Monitors filtered out by `--exclude-name-pattern` (0 when no pattern set). | |
 | `hyperping_healthchecks` | Gauge | Total healthchecks discovered. | |
-| `hyperping_scrape_success` | Gauge | 1 if last API scrape succeeded. | |
+| `hyperping_scrape_success` | Gauge | 1 if last API scrape succeeded. Also 0 when outage state is unknown after repeated ListOutages failures (tiered mode: more than 5 consecutive hot ticks), while monitors still publish. | |
 | `hyperping_scrape_duration_seconds` | Gauge | Duration of last scrape. | |
 | `hyperping_data_age_seconds` | Gauge | Seconds since last successful refresh of the tier; for a tier that has never succeeded, seconds since exporter start. | `tier`, `period` |
 | `hyperping_cache_ttl_seconds` | Gauge | Hot refresh interval: `--cache-ttl` in legacy mode, the effective hot TTL in tiered mode. | |
@@ -527,6 +527,7 @@ Pre-configured rules in `deploy/prometheus/alerts.yml`:
 | `HyperpingMonitorAnomalyHigh` | warning | MCP anomaly score > 0.8 for > 15 min (requires `--mcp-url`) |
 | `HyperpingMonitorMTTAHigh` | warning | MCP MTTA > 10 min for 1 hr (requires `--mcp-url`) |
 | `HyperpingExporterScrapeFailure` | warning | API unreachable for > 5 min |
+| `HyperpingOutageStateUnknown` | critical | `hyperping_scrape_success == 0` for > 1 min. Outage state is unknown after repeated ListOutages failures and `hyperping_monitor_outage_active` has been reset, so resolved outage alerts do not mean recovery. Not covered by the documented inhibit rule; a gap of up to 1 min remains before it fires |
 | `HyperpingDataStale` | warning | Any tier's data age > 2× that tier's `hyperping_tier_ttl_seconds` (so it follows `--hot-ttl` / `--warm-ttl` / `--cold-ttl` and per-project overrides). A tier that has never refreshed ages from exporter start, so it is covered too |
 
 ---
@@ -558,7 +559,7 @@ This exporter shares the same API client as [hyperping/terraform-provider-hyperp
 |---------|-------|-----|
 | `error: API key required` at startup | `HYPERPING_API_KEY` not set | Export the env var or use `--api-key` |
 | `/readyz` returns 503 | No successful API scrape yet | Wait up to `--cache-ttl`; check logs |
-| `hyperping_scrape_success 0` | API unreachable or auth failure | Check API key, network, and logs |
+| `hyperping_scrape_success 0` | API unreachable or auth failure; or, in tiered mode, outage state unknown after more than 5 consecutive failed ListOutages hot ticks (monitors still publish, `hyperping_monitor_outage_active` is reset to 0) | Check API key, network, and logs. For the outage case check the Hyperping outages endpoint, the log line `hot tier list outages keeps failing` and alert `HyperpingOutageStateUnknown`. Do not read resolved outage alerts as recovery while it fires |
 | `hyperping_data_age_seconds` rising | Circuit breaker open | Check Hyperping API status; wait 30s |
 | Rate limit errors in logs | `--cache-ttl` too low | Increase cache-ttl to 60s or higher |
 

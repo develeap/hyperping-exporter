@@ -321,3 +321,32 @@ func gatherEmittedMetricNames(t *testing.T) map[string]struct{} {
 	}
 	return known
 }
+
+// TestOutageStateUnknownAlertIsNotInhibited guards the documented
+// Alertmanager inhibit rule: HyperpingExporterScrapeFailure suppresses every
+// alert matching the documented target regexp. HyperpingOutageStateUnknown
+// fires on the same condition and must keep paging, so its name must not
+// match that regexp (Alertmanager anchors matchers fully).
+func TestOutageStateUnknownAlertIsNotInhibited(t *testing.T) {
+	path := filepath.Join(repoRoot(t), "deploy", "prometheus", "alerts.yml")
+	rf := loadRuleFile(t, path)
+	found := false
+	for _, g := range rf.Groups {
+		for _, r := range g.Rules {
+			if r.Alert == "HyperpingOutageStateUnknown" {
+				found = true
+				assert.Equal(t, "hyperping_scrape_success == 0", strings.TrimSpace(r.Expr))
+			}
+		}
+	}
+	require.True(t, found, "HyperpingOutageStateUnknown must be defined in alerts.yml")
+
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	m := regexp.MustCompile(`alertname =~ "([^"]+)"`).FindSubmatch(raw)
+	require.NotNil(t, m, "documented inhibit target regexp not found in alerts.yml")
+	inhibit := regexp.MustCompile("^(?:" + string(m[1]) + ")$")
+	assert.False(t, inhibit.MatchString("HyperpingOutageStateUnknown"),
+		"HyperpingOutageStateUnknown must not match the inhibit regexp %q", m[1])
+	assert.True(t, inhibit.MatchString("HyperpingMonitorActiveOutage"), "sanity: regexp still targets monitor alerts")
+}

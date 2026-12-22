@@ -28,6 +28,10 @@ All notable changes to this project will be documented in this file.
   breakage surfaces before a tag is pushed.
 - `hyperping_tier_ttl_seconds{tier}` gauge with each active tier's effective
   refresh interval. `HyperpingDataStale` alerts at 2x that value per tier.
+- `HyperpingOutageStateUnknown` alert (`hyperping_scrape_success == 0` for 1m, not covered by
+  the documented inhibit rule) for the case where the outage set is dropped after repeated
+  ListOutages failures and outage alerts resolve without recovery. README and tiered-cache
+  design docs describe the case; a gap of up to 1m remains.
 
 ### Changed
 
@@ -64,6 +68,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- URL label sanitising no longer leaks userinfo for malformed inputs: `://` inside userinfo,
+  an unencoded `/` in the password, the single-slash `http:/user:pw@host` form, and
+  non-RFC text (spaces, `@`, `[::1]`) before `://`.
 - `sanitizeURL` strips userinfo from schemeless (`user:pass@host/path`) and protocol-relative (`//user:pass@host`) monitor URLs.
 - Tiered mode: an enabled tier that has never succeeded now emits
   `hyperping_data_age_seconds` counting from process start, so

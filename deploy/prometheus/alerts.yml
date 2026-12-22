@@ -261,6 +261,28 @@ groups:
             The hyperping-exporter has failed to scrape the Hyperping API for 5+ minutes.
             Metrics are stale. Check API key validity and network connectivity.
 
+      # Fires on the same condition as the alert above but after 1m, and is the
+      # alert to watch for outage state. After more than 5 consecutive failed
+      # ListOutages ticks (tiered mode) the exporter drops its outage set and
+      # sets hyperping_scrape_success to 0 while monitors keep publishing, so
+      # hyperping_monitor_outage_active falls to 0 and HyperpingMonitorActiveOutage
+      # resolves although the outage may still be ongoing. The name deliberately
+      # matches none of the inhibit regexes at the bottom of this file, so
+      # HyperpingExporterScrapeFailure never suppresses it. A bounded gap of up to
+      # 1m between the reset and this alert firing remains.
+      - alert: HyperpingOutageStateUnknown
+        expr: hyperping_scrape_success == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Hyperping outage state is unknown"
+          description: >-
+            hyperping_scrape_success has been 0 for 1+ minute. When it follows repeated
+            ListOutages failures the exporter has reset hyperping_monitor_outage_active
+            to 0, so resolved outage alerts do NOT mean recovery. Check the Hyperping
+            outages endpoint and the exporter logs ("hot tier list outages keeps failing").
+
       # hyperping_data_age_seconds carries {tier, period, project} while
       # hyperping_tier_ttl_seconds carries {tier, project}. The threshold for
       # every tier is 2x that tier's own effective refresh interval, so it
@@ -306,6 +328,10 @@ groups:
 #       - alertname =~ "HyperpingMonitor.*|HyperpingHealthcheck.*|HyperpingTenant.*|HyperpingSSL.*"
 #     equal: []
 #     # Multi-cluster example: equal: [cluster]
+#
+#   # HyperpingOutageStateUnknown must NOT be added to the target regexp above: it
+#   # reports that outage alerts cannot be trusted and has to keep paging while
+#   # HyperpingExporterScrapeFailure is firing.
 #
 #   # HyperpingTenantHealthCritical (score < 60) inhibits HyperpingTenantHealthDegraded (score < 80)
 #   # to avoid duplicate pages for the same condition.
