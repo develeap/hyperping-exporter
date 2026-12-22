@@ -2,18 +2,24 @@
 
 ## Supported Versions
 
+Security fixes are released against the latest minor version of the exporter (the most recent `v*` release). Older minors are not patched; upgrade to the latest release.
+
 | Version | Supported |
 |---------|-----------|
-| Latest release | ✅ Full support |
-| Previous minor | 🔒 Security fixes only |
-| Older | ❌ Not supported |
+| Latest minor release | Yes |
+| Older releases | No |
+
+The Helm chart is versioned independently (`chart-v*` tags); only the latest published chart version is supported.
 
 ## Reporting a Vulnerability
 
 **Do not open a public GitHub issue for security vulnerabilities.**
 
-Use the GitHub Security Advisory tab to report privately:
+Report privately through GitHub private vulnerability reporting:
 **[Report a Vulnerability](https://github.com/develeap/hyperping-exporter/security/advisories/new)**
+(repository **Security** tab, then **Report a vulnerability**).
+
+If you cannot use GitHub private reporting, contact the maintainer, [@KhaledSalhab-Develeap](https://github.com/KhaledSalhab-Develeap), through the contact details on their GitHub profile, and ask for a private channel. Do not post vulnerability details in public.
 
 ### What to include
 
