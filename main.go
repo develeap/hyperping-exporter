@@ -794,6 +794,23 @@ func buildPushRegistry(cfg config, logger *slog.Logger) (*prometheus.Registry, [
 	return registry, collectors, nil
 }
 
+// buildOTLPConfig builds the OTLP pusher configuration. The registry is only
+// exported over OTLP in push-only mode; otherwise it is served on /metrics.
+func buildOTLPConfig(cfg config, registry *prometheus.Registry) otelpush.Config {
+	c := otelpush.Config{
+		Endpoint:  cfg.otlpEndpoint,
+		Protocol:  cfg.otlpProtocol,
+		Headers:   parseOTLPHeaders(cfg.otlpHeaders),
+		Interval:  cfg.otlpInterval,
+		Insecure:  cfg.otlpInsecure,
+		Namespace: cfg.namespace,
+	}
+	if cfg.disableMetricsEndpoint {
+		c.Gatherer = registry
+	}
+	return c
+}
+
 // maybeWarnUnauthenticatedBind emits a single warning at startup when the
 // exporter binds to any-interface (":port", "0.0.0.0:port", "[::]:port")
 // without a web-config file. The default bind is intentionally any-interface
@@ -1028,17 +1045,7 @@ func run() int {
 	defer stop()
 
 	if cfg.otlpEndpoint != "" {
-		otelCfg := otelpush.Config{
-			Endpoint:  cfg.otlpEndpoint,
-			Protocol:  cfg.otlpProtocol,
-			Headers:   parseOTLPHeaders(cfg.otlpHeaders),
-			Interval:  cfg.otlpInterval,
-			Insecure:  cfg.otlpInsecure,
-			Namespace: cfg.namespace,
-		}
-		if cfg.disableMetricsEndpoint {
-			otelCfg.Gatherer = registry
-		}
+		otelCfg := buildOTLPConfig(cfg, registry)
 		pusher, err := otelpush.NewPusher(ctx, otelCfg, collectors)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: initialize OTLP pusher: %v\n", err)

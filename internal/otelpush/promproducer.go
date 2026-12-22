@@ -11,6 +11,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -51,8 +52,14 @@ func (p *promProducer) Produce(context.Context) ([]metricdata.ScopeMetrics, erro
 		return nil, nil
 	}
 	mfs, err := p.gatherer.Gather()
-	// Gather may return partial results together with an error; export what
-	// was gathered and surface the error.
+	// Gather may return partial results together with an error. The error is
+	// reported through the OTel error handler and never returned: the
+	// periodic reader skips the whole export when a producer fails, which
+	// would also drop the snapshot gauges, and push-only mode has no /metrics
+	// fallback.
+	if err != nil {
+		otel.Handle(fmt.Errorf("gather prometheus registry: %w", err))
+	}
 	now := time.Now()
 	metrics := make([]metricdata.Metrics, 0, len(mfs))
 	for _, mf := range mfs {
@@ -60,16 +67,13 @@ func (p *promProducer) Produce(context.Context) ([]metricdata.ScopeMetrics, erro
 			metrics = append(metrics, m)
 		}
 	}
-	if err != nil {
-		err = fmt.Errorf("gather prometheus registry: %w", err)
-	}
 	if len(metrics) == 0 {
-		return nil, err
+		return nil, nil
 	}
 	return []metricdata.ScopeMetrics{{
 		Scope:   instrumentation.Scope{Name: promScopeName},
 		Metrics: metrics,
-	}}, err
+	}}, nil
 }
 
 func (p *promProducer) convert(mf *dto.MetricFamily, now time.Time) (metricdata.Metrics, bool) {
@@ -108,7 +112,11 @@ func (p *promProducer) convert(mf *dto.MetricFamily, now time.Time) (metricdata.
 				counts = append(counts, b.GetCumulativeCount()-prev)
 				prev = b.GetCumulativeCount()
 			}
-			counts = append(counts, h.GetSampleCount()-prev) // +Inf overflow
+			var overflow uint64
+			if h.GetSampleCount() > prev {
+				overflow = h.GetSampleCount() - prev
+			}
+			counts = append(counts, overflow) // +Inf overflow
 			dps = append(dps, metricdata.HistogramDataPoint[float64]{
 				Attributes: attrs(pm), StartTime: p.start, Time: now,
 				Count: h.GetSampleCount(), Sum: h.GetSampleSum(),

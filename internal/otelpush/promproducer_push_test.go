@@ -66,7 +66,6 @@ func pushBodies(t *testing.T, gatherer prometheus.Gatherer) string {
 		Interval: 50 * time.Millisecond, Gatherer: gatherer,
 	}, nil)
 	require.NoError(t, err)
-	time.Sleep(300 * time.Millisecond)
 	_ = p.Shutdown(context.Background())
 	mu.Lock()
 	defer mu.Unlock()

@@ -6,15 +6,19 @@ package otelpush_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
+	"github.com/develeap/hyperping-exporter/internal/collector"
 	"github.com/develeap/hyperping-exporter/internal/otelpush"
 )
 
@@ -133,11 +137,60 @@ type errGatherer struct{}
 
 func (errGatherer) Gather() ([]*dto.MetricFamily, error) { return nil, errors.New("boom") }
 
-func TestPromProducer_GatherErrorSurfaced(t *testing.T) {
+// A gather error must not be returned to the reader: the periodic reader
+// skips the whole export when a producer fails, which would also drop the
+// snapshot gauges. The error is reported via the OTel error handler instead.
+func TestPromProducer_GatherErrorDoesNotFailProduce(t *testing.T) {
+	var mu sync.Mutex
+	var handled []error
+	otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+		mu.Lock()
+		handled = append(handled, err)
+		mu.Unlock()
+	}))
+	t.Cleanup(func() { otel.SetErrorHandler(otel.ErrorHandlerFunc(func(error) {})) })
+
 	sm, err := otelpush.NewPromProducer(errGatherer{}).Produce(context.Background())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "boom")
+	require.NoError(t, err)
 	assert.Empty(t, sm)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, handled, 1)
+	assert.Contains(t, handled[0].Error(), "boom")
+}
+
+// partialGatherer returns usable families together with an error.
+type partialGatherer struct{ mfs []*dto.MetricFamily }
+
+func (g partialGatherer) Gather() ([]*dto.MetricFamily, error) {
+	return g.mfs, errors.New("dup series")
+}
+
+func TestPromProducer_PartialGatherStillProduces(t *testing.T) {
+	name, help := "ok_total", "h"
+	typ := dto.MetricType_COUNTER
+	v := 2.0
+	g := partialGatherer{mfs: []*dto.MetricFamily{{
+		Name: &name, Help: &help, Type: &typ,
+		Metric: []*dto.Metric{{Counter: &dto.Counter{Value: &v}}},
+	}}}
+	sm, err := otelpush.NewPromProducer(g).Produce(context.Background())
+	require.NoError(t, err)
+	require.Len(t, sm, 1)
+	require.Len(t, sm[0].Metrics, 1)
+}
+
+// Through a real reader: a failing gatherer must not stop the other metrics
+// from being collected (the periodic reader drops the export on any error).
+func TestPromProducer_FailingGathererKeepsReaderCollecting(t *testing.T) {
+	reader := sdkmetric.NewManualReader(sdkmetric.WithProducer(otelpush.NewPromProducer(errGatherer{})))
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })
+	require.NoError(t, otelpush.RegisterBridgeCallbacks(provider, []otelpush.CollectorSource{&fakeSource{project: "p", snap: collector.Snapshot{DataAges: map[string]float64{"hot": 1}}}}, "hyperping"))
+
+	var rm metricdata.ResourceMetrics
+	require.NoError(t, reader.Collect(context.Background(), &rm))
+	assert.NotEmpty(t, rm.ScopeMetrics)
 }
 
 func TestPromProducer_NilGathererProducesNothing(t *testing.T) {
