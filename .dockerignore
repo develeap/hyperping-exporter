@@ -9,4 +9,3 @@ deploy/
 *.html
 coverage.*
 /dist/
-internal/client/testdata/

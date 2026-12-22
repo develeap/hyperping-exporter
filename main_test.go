@@ -815,3 +815,73 @@ func TestParseConfig_OTLPHeadersFlagBeatsEnv(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "Authorization=flag", cfg.otlpHeaders)
 }
+
+// Single-key mode must keep emitting the 7d/30d series and the tenant health
+// score (which needs 30d reports) without any flag: pre-1.8 behaviour.
+func TestParseConfig_SingleKey_DefaultPeriods(t *testing.T) {
+	resetFlags(t, []string{"test"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("HYPERPING_PERIODS", "")
+
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	require.Len(t, cfg.projects, 1)
+	assert.Equal(t, []string{"24h", "7d", "30d"}, cfg.projects[0].Periods)
+}
+
+func TestParseConfig_SingleKey_PeriodsFlag(t *testing.T) {
+	resetFlags(t, []string{"test", "--periods", "24h, 90d,24h"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("HYPERPING_PERIODS", "")
+
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	assert.Equal(t, []string{"24h", "90d"}, cfg.projects[0].Periods)
+}
+
+func TestParseConfig_SingleKey_PeriodsFromEnv(t *testing.T) {
+	resetFlags(t, []string{"test"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("HYPERPING_PERIODS", "24h,7d,30d,365d")
+
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	assert.Equal(t, []string{"24h", "7d", "30d", "365d"}, cfg.projects[0].Periods)
+}
+
+func TestParseConfig_PeriodsFlagBeatsEnv(t *testing.T) {
+	resetFlags(t, []string{"test", "--periods", "24h"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("HYPERPING_PERIODS", "7d")
+
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	assert.Equal(t, []string{"24h"}, cfg.projects[0].Periods)
+}
+
+func TestParseConfig_PeriodsInvalidToken(t *testing.T) {
+	resetFlags(t, []string{"test", "--periods", "24h,2d"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("HYPERPING_PERIODS", "")
+
+	var stderr bytes.Buffer
+	_, ok := parseConfigOut(&stderr)
+	assert.False(t, ok)
+	assert.Contains(t, stderr.String(), `invalid period "2d"`)
+}
+
+// Per-project periods live in the projects file; a global --periods would be
+// silently ignored there, so it is refused.
+func TestParseConfig_PeriodsWithProjectsFileRejected(t *testing.T) {
+	dir := t.TempDir()
+	pf := filepath.Join(dir, "projects.yaml")
+	require.NoError(t, os.WriteFile(pf, []byte("- id: a\n  apiKey: k\n"), 0o600))
+	resetFlags(t, []string{"test", "--projects-file", pf, "--periods", "7d"})
+	t.Setenv("HYPERPING_API_KEY", "")
+	os.Unsetenv("HYPERPING_API_KEY")
+
+	var stderr bytes.Buffer
+	_, ok := parseConfigOut(&stderr)
+	assert.False(t, ok)
+	assert.Contains(t, stderr.String(), "--periods")
+}
