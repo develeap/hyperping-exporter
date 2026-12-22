@@ -339,8 +339,11 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 
 // refreshWarm fetches WARM-tier endpoints in parallel: the 24h SLA report
 // for all monitors, the full maintenance list, and MCP per-monitor metrics
-// (response time, MTTA, anomalies) plus the global alert count. On a fatal
-// failure the previous WARM snapshot pointer is left intact. Per-monitor
+// (response time, MTTA, anomalies) plus the global alert count. When every
+// source fails (reports, maintenance, and every MCP call or no MCP client)
+// the previous WARM snapshot and its refreshedAt are left intact so
+// hyperping_data_age_seconds keeps growing. Any single surviving source
+// publishes a (possibly partial) snapshot. Per-monitor
 // MCP failures are non-fatal and degrade gracefully via stale-value carry
 // from the previous WARM snapshot.
 func (t *tieredRefresher) refreshWarm(ctx context.Context) {
@@ -402,9 +405,13 @@ func (t *tieredRefresher) refreshWarm(ctx context.Context) {
 	// previous snapshot (and its refreshedAt) so hyperping_data_age_seconds
 	// keeps growing instead of resetting to 0 on an empty snapshot. A
 	// missing MCP client contributes no data, so it counts as failed.
-	if reportErr != nil && maintErr != nil && (t.mcp == nil || mcpErr != nil) {
+	// fetchMcpDataForTier never returns an error (per-call failures only
+	// mark the result partial), so MCP success is judged by whether at
+	// least one call succeeded.
+	mcpFresh := t.mcp != nil && mcp.succeeded > 0
+	if reportErr != nil && maintErr != nil && !mcpFresh {
 		t.logger.Warn("warm tier produced no fresh data; retaining stale snapshot", "tier", "warm",
-			"reports_error", reportErr, "maintenance_error", maintErr, "mcp_error", mcpErr)
+			"reports_error", reportErr, "maintenance_error", maintErr, "mcp_configured", t.mcp != nil)
 		return
 	}
 
@@ -703,6 +710,9 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 		mu       sync.Mutex
 		wg       sync.WaitGroup
 		failures atomic.Int64
+		// successes counts MCP calls that returned without error, so the
+		// caller can tell a total outage from a partial one.
+		successes atomic.Int64
 	)
 
 	// Global alerts fetch.
@@ -717,6 +727,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 			t.logger.Warn("mcp list_recent_alerts failed", "tier", tier, "error", err)
 			return
 		}
+		successes.Add(1)
 		if alerts == nil {
 			return
 		}
@@ -727,6 +738,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 
 	if len(monitors) == 0 {
 		wg.Wait()
+		res.succeeded = int(successes.Load())
 		if failures.Load() > 0 {
 			res.partial = true
 			if t.mcpMetrics != nil {
@@ -773,6 +785,9 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 						now := time.Now().UTC()
 						report, err := t.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
 						cancel()
+						if err == nil {
+							successes.Add(1)
+						}
 						if err == nil && report != nil {
 							mu.Lock()
 							res.responseTime[uuid] = report.AvgResponseTime
@@ -806,6 +821,9 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 						now := time.Now().UTC()
 						report, err := t.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
 						cancel()
+						if err == nil {
+							successes.Add(1)
+						}
 						if err == nil && report != nil && len(report.Monitors) > 0 {
 							// Per-UUID call should return exactly one entry
 							// for the queried uuid; iterate defensively in
@@ -833,6 +851,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 						anomalies, err := t.mcp.GetMonitorAnomalies(opCtx, uuid)
 						cancel()
 						if err == nil {
+							successes.Add(1)
 							maxScore := 0.0
 							for _, a := range anomalies {
 								if a.Score > maxScore {
@@ -856,6 +875,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 	}
 	wg.Wait()
 
+	res.succeeded = int(successes.Load())
 	if failures.Load() > 0 {
 		res.partial = true
 		if t.mcpMetrics != nil {

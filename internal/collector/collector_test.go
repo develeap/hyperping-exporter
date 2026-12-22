@@ -189,7 +189,7 @@ func TestDescribe(t *testing.T) {
 		descs = append(descs, d)
 	}
 	// 29 previous + 5 MCP (EXP-01) + 1 cache_ttl + 1 monitors_excluded = 36
-	assert.Len(t, descs, 36)
+	assert.Len(t, descs, 37)
 }
 
 // newTieredCollectorForRefreshTest builds a tiered Collector configured for
@@ -425,10 +425,10 @@ func TestRefresh_PreservesOldCacheOnError(t *testing.T) {
 
 	// Old monitor data remains; lastSuccessTime was set on first scrape so data_age IS emitted.
 	// Per monitor: up + paused + check_interval + info + outage_active + status_code + tier + inMaintenance = 8
-	// Summary: 4, Tenant: up_ratio + active_outages + data_age + incidents_open + maintenance_windows_active + cache_ttl + excluded = 7
-	// MCP: alertCount = 1. Total: 8 + 4 + 7 + 1 = 20
+	// Summary: 4, Tenant: up_ratio + active_outages + data_age + incidents_open + maintenance_windows_active + cache_ttl + excluded + tier_ttl = 8
+	// MCP: alertCount = 1. Total: 8 + 4 + 8 + 1 = 21
 	count := testutil.CollectAndCount(c)
-	assert.Equal(t, 20, count)
+	assert.Equal(t, 21, count)
 }
 
 func TestCollect_WithMonitorsAndHealthchecks(t *testing.T) {
@@ -473,7 +473,7 @@ func TestCollect_WithMonitorsAndHealthchecks(t *testing.T) {
 	// Tenant: up_ratio + active_outages + data_age + incidents_open + maintenance_windows_active + cache_ttl + excluded = 7
 	// MCP: alertCount = 1. Total = 9 + 8 + 3 + 4 + 7 + 1 = 32
 	count := testutil.CollectAndCount(c)
-	assert.Equal(t, 32, count)
+	assert.Equal(t, 33, count)
 }
 
 func TestCollect_EmptyCache(t *testing.T) {
@@ -482,7 +482,7 @@ func TestCollect_EmptyCache(t *testing.T) {
 	// No refresh: 4 summary + 6 tenant (up_ratio + active_outages + incidents_open + maintenance_windows_active + cache_ttl + excluded;
 	// no data_age, no health_score) + 1 MCP (alertCount) = 11
 	count := testutil.CollectAndCount(c)
-	assert.Equal(t, 11, count)
+	assert.Equal(t, 12, count)
 }
 
 func TestCollect_NoSSLExpiration(t *testing.T) {
@@ -507,7 +507,7 @@ func TestCollect_NoSSLExpiration(t *testing.T) {
 	// Summary: 4, Tenant: up_ratio + active_outages + data_age + incidents_open + maintenance_windows_active + cache_ttl + excluded = 7
 	// MCP: alertCount = 1. Total = 8 + 4 + 7 + 1 = 20
 	count := testutil.CollectAndCount(c)
-	assert.Equal(t, 20, count)
+	assert.Equal(t, 21, count)
 }
 
 func TestCollect_SummaryMetricValues(t *testing.T) {
@@ -1785,7 +1785,7 @@ func TestCollect_CacheTTLSeconds(t *testing.T) {
 	c.Refresh(context.Background())
 
 	expected := `
-# HELP hyperping_cache_ttl_seconds Cache refresh interval in seconds (value of --cache-ttl).
+# HELP hyperping_cache_ttl_seconds Cache refresh interval in seconds (value of --cache-ttl in legacy mode, the effective hot TTL in tiered mode).
 # TYPE hyperping_cache_ttl_seconds gauge
 hyperping_cache_ttl_seconds{project="default"} 45
 `

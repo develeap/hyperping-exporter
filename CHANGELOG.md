@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Tiered mode: `hyperping_scrape_success` now reflects the latest HOT
+  refresh attempt (it stayed 1 while a stale snapshot was served).
+- Tiered mode: a total WARM failure (reports, maintenance and every MCP
+  call failing) keeps the previous snapshot, so
+  `hyperping_data_age_seconds{tier="warm"}` grows instead of resetting to 0.
+- A failed `ListOutages` keeps the previous active outage set instead of
+  clearing it.
+- `HyperpingDataStale` now fires for the warm and cold tiers (previously
+  its join silently dropped them) and no longer errors when several
+  exporters share a `project` label.
+
+### Added
+
+- `hyperping_tier_ttl_seconds{tier}` gauge with each active tier's effective
+  refresh interval. `HyperpingDataStale` alerts at 2x that value per tier.
+
+### Changed
+
+- `hyperping_cache_ttl_seconds` reports the effective hot TTL in tiered mode.
+
 ### Changed
 
 - The Hyperping API client now comes from the official module

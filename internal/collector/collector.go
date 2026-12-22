@@ -252,6 +252,7 @@ type collectorDescs struct {
 	monitorAnomalyScore       *prometheus.Desc
 	alertCount                *prometheus.Desc
 	cacheTTLDesc              *prometheus.Desc
+	tierTTLDesc               *prometheus.Desc
 	excludedDesc              *prometheus.Desc
 }
 
@@ -352,8 +353,15 @@ func newCollectorDescs(ns, project string) collectorDescs {
 		),
 		cacheTTLDesc: prometheus.NewDesc(
 			fqn(ns, "cache", "ttl_seconds"),
-			"Cache refresh interval in seconds (value of --cache-ttl).",
+			"Cache refresh interval in seconds (value of --cache-ttl in legacy mode, the effective hot TTL in tiered mode).",
 			nil, cl,
+		),
+		tierTTLDesc: prometheus.NewDesc(
+			fqn(ns, "tier", "ttl_seconds"),
+			"Effective refresh interval in seconds of each active cache tier (hot, warm, cold). "+
+				"Legacy mode reports a single hot tier equal to --cache-ttl. Used by HyperpingDataStale "+
+				"to derive per-tier staleness thresholds.",
+			[]string{"tier"}, cl,
 		),
 		excludedDesc: prometheus.NewDesc(
 			fqn(ns, "excluded", "monitors"),
@@ -651,6 +659,9 @@ type mcpData struct {
 	// via the mcp_partial=true field in the cache-refreshed log line and
 	// via the hyperping_mcp_partial_refresh_total counter.
 	partial bool
+	// succeeded counts MCP calls that completed without error in the tier
+	// fetch. Zero with an MCP client configured means a total MCP outage.
+	succeeded int
 }
 
 // fetchMcpData fetches advanced metrics from the MCP server in parallel.
@@ -1045,6 +1056,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.monitorAnomalyScore
 	ch <- c.alertCount
 	ch <- c.cacheTTLDesc
+	ch <- c.tierTTLDesc
 	ch <- c.excludedDesc
 }
 
@@ -1386,8 +1398,30 @@ func (c *Collector) emitTenantMetrics(ch chan<- prometheus.Metric, snap collecto
 	ch <- prometheus.MustNewConstMetric(c.maintenanceWindowsActive, prometheus.GaugeValue,
 		float64(snap.activeMaintenanceCount))
 
-	ch <- prometheus.MustNewConstMetric(c.cacheTTLDesc, prometheus.GaugeValue,
-		c.cacheTTL.Seconds())
+	// cache_ttl_seconds carries the effective HOT interval: --cache-ttl in
+	// legacy mode, the resolved hot TTL in tiered mode.
+	hotTTL := c.cacheTTL
+	if c.cacheMode == CacheModeTiered {
+		hotTTL = c.hotTTL
+	}
+	ch <- prometheus.MustNewConstMetric(c.cacheTTLDesc, prometheus.GaugeValue, hotTTL.Seconds())
+	if c.cacheMode == CacheModeTiered {
+		for _, tt := range []struct {
+			tier    string
+			ttl     time.Duration
+			enabled bool
+		}{
+			{"hot", c.hotTTL, c.hotEnabled},
+			{"warm", c.warmTTL, c.warmEnabled},
+			{"cold", c.coldTTL, c.coldEnabled},
+		} {
+			if tt.enabled {
+				ch <- prometheus.MustNewConstMetric(c.tierTTLDesc, prometheus.GaugeValue, tt.ttl.Seconds(), tt.tier)
+			}
+		}
+	} else {
+		ch <- prometheus.MustNewConstMetric(c.tierTTLDesc, prometheus.GaugeValue, c.cacheTTL.Seconds(), "hot")
+	}
 	ch <- prometheus.MustNewConstMetric(c.excludedDesc, prometheus.GaugeValue,
 		float64(snap.excludedCount))
 }

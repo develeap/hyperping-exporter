@@ -128,6 +128,9 @@ func (t *tieredRefresher) buildCollectorSnapshot() collectorSnapshot
 - Eager initial HOT fetch in `start()` blocks until first HOT succeeds or context errors. WARM and COLD start their tickers and fire on first tick (do not block startup).
 - Readers (Collect, IsReady, etc.) do 3 `Load()` calls and stitch. Acceptable torn read across tiers — each tier's data is independent.
 - Per-tier failure isolation: a tier whose refresh function aborts before `Store(...)` leaves the previous pointer in place. Stale data continues to serve.
+- WARM stores a snapshot only when at least one source succeeded (24h reports, maintenance, or at least one MCP call). When all fail, the previous snapshot and its `refreshedAt` are kept so `hyperping_data_age_seconds{tier="warm"}` keeps growing.
+- `hyperping_scrape_success` follows the latest HOT attempt (monitors and healthchecks), not mere presence of a HOT snapshot; a failed ListOutages keeps the previous outage set.
+- `hyperping_tier_ttl_seconds{tier}` exposes each active tier's effective TTL; `HyperpingDataStale` alerts at 2x that value per tier.
 - `partial_refresh_total{tier=hot|warm|cold}` counter increments on per-call MCP failures (existing semantics preserved per tier).
 
 ## Lifecycle, startup, restart

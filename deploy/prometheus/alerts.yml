@@ -262,25 +262,25 @@ groups:
             Metrics are stale. Check API key validity and network connectivity.
 
       # hyperping_data_age_seconds carries {tier, period, project} while
-      # hyperping_cache_ttl_seconds carries only {project}, so the hot-tier
-      # comparison must join explicitly on project (many-to-one).
+      # hyperping_tier_ttl_seconds carries {tier, project}. The threshold for
+      # every tier is 2x that tier's own effective refresh interval, so it
+      # adapts to --cache-ttl (legacy mode), --hot-ttl / --warm-ttl /
+      # --cold-ttl and per-project cache overrides with no manual tuning.
       #
-      # Thresholds per tier:
-      #   hot  - 2x hyperping_cache_ttl_seconds; adapts to --cache-ttl.
-      #   warm - 1800s (6x the default 5m --warm-ttl).
-      #   cold - 3600s (4x the default 15m --cold-ttl).
-      # The exporter does not expose the warm/cold TTLs, so raise the fixed
-      # warm/cold values here if you run longer --warm-ttl / --cold-ttl.
+      # The join uses ignoring(period) rather than on(project) so that
+      # instance and job also take part in the match: two exporters that
+      # share a project label (the default is "default" for every
+      # single-project deployment) must not collide into a
+      # many-to-many match error, which would silently disable the rule.
+      #
+      # A tier that has never completed a refresh emits no data_age series,
+      # so it is not covered here; use HyperpingExporterScrapeFailure and
+      # readiness probes for startup failures.
       - alert: HyperpingDataStale
         expr: |
-          (
-            hyperping_data_age_seconds{tier="hot"}
-              > on(project) group_left() (2 * hyperping_cache_ttl_seconds)
-          )
-          or
-          (hyperping_data_age_seconds{tier="warm"} > 1800)
-          or
-          (hyperping_data_age_seconds{tier="cold"} > 3600)
+          hyperping_data_age_seconds
+            > ignoring(period) group_left()
+          (2 * hyperping_tier_ttl_seconds)
         for: 2m
         labels:
           severity: warning

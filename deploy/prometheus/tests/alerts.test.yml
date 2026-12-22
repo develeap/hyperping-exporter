@@ -213,14 +213,15 @@ tests:
 
   # --- HyperpingDataStale ---
   # hyperping_data_age_seconds carries {tier, period, project}; the TTL gauge
-  # carries only {project}. The rule must join them explicitly on project.
+  # hyperping_tier_ttl_seconds carries {tier, project}. The threshold is 2x
+  # the tier's own TTL, joined with ignoring(period) so instance/job match too.
 
-  - name: DataStale fires for hot tier older than 2x cache TTL
+  - name: DataStale fires for hot tier older than 2x hot TTL
     interval: 1m
     input_series:
       - series: 'hyperping_data_age_seconds{tier="hot",period="",project="p1"}'
         values: '5000x10'
-      - series: 'hyperping_cache_ttl_seconds{project="p1"}'
+      - series: 'hyperping_tier_ttl_seconds{tier="hot",project="p1"}'
         values: '60x10'
     alert_rule_test:
       - eval_time: 5m
@@ -241,8 +242,21 @@ tests:
     input_series:
       - series: 'hyperping_data_age_seconds{tier="hot",period="",project="p1"}'
         values: '90x10'
-      - series: 'hyperping_cache_ttl_seconds{project="p1"}'
+      - series: 'hyperping_tier_ttl_seconds{tier="hot",project="p1"}'
         values: '60x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HyperpingDataStale
+        exp_alerts: []
+
+  - name: DataStale hot threshold follows a 5m hot TTL, healthy at 8m
+    interval: 1m
+    input_series:
+      # Default 60s cache TTL would call 480s stale; a 5m hot TTL must not.
+      - series: 'hyperping_data_age_seconds{tier="hot",period="",project="p1"}'
+        values: '480x10'
+      - series: 'hyperping_tier_ttl_seconds{tier="hot",project="p1"}'
+        values: '300x10'
     alert_rule_test:
       - eval_time: 5m
         alertname: HyperpingDataStale
@@ -253,11 +267,11 @@ tests:
     input_series:
       - series: 'hyperping_data_age_seconds{tier="hot",period="",project="p1"}'
         values: '100x10'
-      - series: 'hyperping_cache_ttl_seconds{project="p1"}'
+      - series: 'hyperping_tier_ttl_seconds{tier="hot",project="p1"}'
         values: '60x10'
       - series: 'hyperping_data_age_seconds{tier="hot",period="",project="p2"}'
         values: '100x10'
-      - series: 'hyperping_cache_ttl_seconds{project="p2"}'
+      - series: 'hyperping_tier_ttl_seconds{tier="hot",project="p2"}'
         values: '30x10'
     alert_rule_test:
       - eval_time: 5m
@@ -273,18 +287,61 @@ tests:
                 The hyperping-exporter hot-tier cache has not been refreshed in 1m 40s.
                 The exporter may be stalled. Restart if the issue persists.
 
-  - name: DataStale fires for warm tier beyond its own threshold, not the hot TTL multiple
+  - name: DataStale with two exporters sharing a project label evaluates and fires only for the stale instance
     interval: 1m
     input_series:
-      # 600s is 5x the 60s cache TTL but only 2x the default 5m warm refresh: healthy.
+      - series: 'hyperping_data_age_seconds{tier="hot",period="",project="default",instance="a:9312",job="hyperping"}'
+        values: '5000x10'
+      - series: 'hyperping_tier_ttl_seconds{tier="hot",project="default",instance="a:9312",job="hyperping"}'
+        values: '60x10'
+      - series: 'hyperping_data_age_seconds{tier="hot",period="",project="default",instance="b:9312",job="hyperping"}'
+        values: '30x10'
+      - series: 'hyperping_tier_ttl_seconds{tier="hot",project="default",instance="b:9312",job="hyperping"}'
+        values: '60x10'
+      - series: 'hyperping_data_age_seconds{tier="warm",period="24h",project="default",instance="b:9312",job="hyperping"}'
+        values: '5000x10'
+      - series: 'hyperping_tier_ttl_seconds{tier="warm",project="default",instance="b:9312",job="hyperping"}'
+        values: '300x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HyperpingDataStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              tier: hot
+              project: default
+              instance: "a:9312"
+              job: hyperping
+            exp_annotations:
+              summary: "Hyperping hot-tier data is stale (1h 23m 20s old)"
+              description: >-
+                The hyperping-exporter hot-tier cache has not been refreshed in 1h 23m 20s.
+                The exporter may be stalled. Restart if the issue persists.
+          - exp_labels:
+              severity: warning
+              tier: warm
+              period: 24h
+              project: default
+              instance: "b:9312"
+              job: hyperping
+            exp_annotations:
+              summary: "Hyperping warm-tier data is stale (1h 23m 20s old)"
+              description: >-
+                The hyperping-exporter warm-tier cache has not been refreshed in 1h 23m 20s.
+                The exporter may be stalled. Restart if the issue persists.
+
+  - name: DataStale fires for warm tier beyond 2x its own TTL, not the hot TTL multiple
+    interval: 1m
+    input_series:
+      # 600s is 10x the 60s hot TTL but only 2x the 5m warm TTL: healthy.
       - series: 'hyperping_data_age_seconds{tier="warm",period="24h",project="p1"}'
         values: '600x10'
       - series: 'hyperping_data_age_seconds{tier="warm",period="24h",project="p2"}'
         values: '3600x10'
-      - series: 'hyperping_cache_ttl_seconds{project="p1"}'
-        values: '60x10'
-      - series: 'hyperping_cache_ttl_seconds{project="p2"}'
-        values: '60x10'
+      - series: 'hyperping_tier_ttl_seconds{tier="warm",project="p1"}'
+        values: '300x10'
+      - series: 'hyperping_tier_ttl_seconds{tier="warm",project="p2"}'
+        values: '300x10'
     alert_rule_test:
       - eval_time: 5m
         alertname: HyperpingDataStale
@@ -300,17 +357,19 @@ tests:
                 The hyperping-exporter warm-tier cache has not been refreshed in 1h 0m 0s.
                 The exporter may be stalled. Restart if the issue persists.
 
-  - name: DataStale fires for cold tier beyond its threshold and not before
+  - name: DataStale cold threshold follows a 2h cold TTL (healthy at 5000s, fires beyond 2x)
     interval: 1m
     input_series:
+      # Documented override coldTTL=2h: 5000s sits inside one cycle and must
+      # not alert; 15000s is beyond 2x (14400s) and must.
       - series: 'hyperping_data_age_seconds{tier="cold",period="30d",project="p1"}'
-        values: '1800x10'
-      - series: 'hyperping_data_age_seconds{tier="cold",period="7d",project="p2"}'
+        values: '5000x10'
+      - series: 'hyperping_tier_ttl_seconds{tier="cold",project="p1"}'
         values: '7200x10'
-      - series: 'hyperping_cache_ttl_seconds{project="p1"}'
-        values: '60x10'
-      - series: 'hyperping_cache_ttl_seconds{project="p2"}'
-        values: '60x10'
+      - series: 'hyperping_data_age_seconds{tier="cold",period="7d",project="p2"}'
+        values: '15000x10'
+      - series: 'hyperping_tier_ttl_seconds{tier="cold",project="p2"}'
+        values: '7200x10'
     alert_rule_test:
       - eval_time: 5m
         alertname: HyperpingDataStale
@@ -321,7 +380,17 @@ tests:
               period: 7d
               project: p2
             exp_annotations:
-              summary: "Hyperping cold-tier data is stale (2h 0m 0s old)"
+              summary: "Hyperping cold-tier data is stale (4h 10m 0s old)"
               description: >-
-                The hyperping-exporter cold-tier cache has not been refreshed in 2h 0m 0s.
+                The hyperping-exporter cold-tier cache has not been refreshed in 4h 10m 0s.
                 The exporter may be stalled. Restart if the issue persists.
+
+  - name: DataStale does not fire without a TTL series for the tier
+    interval: 1m
+    input_series:
+      - series: 'hyperping_data_age_seconds{tier="cold",period="30d",project="p1"}'
+        values: '99999x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HyperpingDataStale
+        exp_alerts: []
