@@ -113,6 +113,7 @@ All flags can also be set via environment variables.
 | `--namespace` | `HYPERPING_EXPORTER_NAMESPACE` | `hyperping` | Metric name prefix. Must match `[a-zA-Z_][a-zA-Z0-9_]{0,63}`. |
 | `--mcp-url` | `(flag only)` | `(official)` | Custom Hyperping MCP server URL. |
 | `--exclude-name-pattern` | `(flag only)` | *(none)* | RE2 regex; monitors whose name matches are dropped from all per-monitor metrics and tenant aggregates. Typical use: `'\[DRILL|\[TEST'` to keep synthetic monitors out of fleet health. |
+| `--periods` | `HYPERPING_PERIODS` | `24h,7d,30d` | Single-key mode only. Comma-separated SLA report windows (`24h`, `7d`, `30d`, `90d`, `365d`). `hyperping_tenant_health_score` requires `30d`; narrowing the list drops the series that depend on the removed windows. Rejected together with `--projects-file` (set `periods` per project there). Helm: `config.periods`. |
 | `--projects-file` | `HYPERPING_PROJECTS_FILE` | *(none)* | Path to a YAML list of `{id, apiKey\|apiKeyFile, mcpUrl?, excludeNamePattern?}` entries. Mutually exclusive with `--api-key` / `--api-key-file` / `HYPERPING_API_KEY`. Enables multi-project mode: every metric series carries a `project` constLabel set to the entry's `id`. See the [Multi-project deployments](#multi-project-deployments) section. |
 | `--web.config.file` | `(flag only)` | *(none)* | Path to web config file for TLS / basic auth. See [exporter-toolkit web-configuration](https://github.com/prometheus/exporter-toolkit/blob/master/docs/web-configuration.md). |
 | `--disable-metrics-endpoint` | `HYPERPING_DISABLE_METRICS_ENDPOINT` | `false` | Skip the HTTP server entirely (push-only mode). Requires `--otlp-endpoint`. Suppresses `/metrics`, `/healthz`, `/readyz`. The chart also suppresses ports, probes, and Service. See the push-only mode section above for probe strategy guidance. |
@@ -250,10 +251,12 @@ the block through to the rendered projects file verbatim; see
 
 The period-bearing metric set (SLA ratio, downtime, outages, longest
 outage, MTTR, MTTA, and the tenant SLA average) fans out across the
-SLA report windows configured for each project. The default window is
+SLA report windows configured for each project. In projects-file mode the default window is
 `24h` so a chart 1.7.x values.yaml renders byte-identical projects.yaml
 on the wire; operators opt into the additional windows by setting the
-`periods` field on a project entry:
+`periods` field on a project entry (single-key mode uses `--periods` /
+`HYPERPING_PERIODS` instead, defaulting to `24h,7d,30d` as before 1.8 so
+`hyperping_tenant_health_score` and the 7d/30d SLA series keep working):
 
 ```yaml
 - id: hyp_core
@@ -412,7 +415,7 @@ that treated MTTA series as always-present should switch to
 | `hyperping_tenant_monitors_up_ratio` | Gauge | Fraction of monitors up (0–1). | |
 | `hyperping_tenant_active_outages` | Gauge | Total active outages. | |
 | `hyperping_tenant_avg_sla_ratio` | Gauge | Average SLA ratio across visible monitors for the labelled period. | `period` |
-| `hyperping_tenant_health_score` | Gauge | Composite health score (0–100). | |
+| `hyperping_tenant_health_score` | Gauge | Composite health score (0–100). Requires the `30d` period. | |
 | `hyperping_incidents_open` | Gauge | Count of open incidents. | |
 | `hyperping_maintenance_windows_active` | Gauge | Active maintenance windows. | |
 | `hyperping_incident_active` | Gauge | 1 per active incident. | `tenant`, `tier`, `severity` |

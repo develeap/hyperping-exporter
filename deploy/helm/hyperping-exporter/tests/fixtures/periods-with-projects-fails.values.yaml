@@ -1,0 +1,5 @@
+config:
+  periods: ["24h", "7d"]
+  projects:
+    - id: hyp_core
+      existingSecret: hp-core
