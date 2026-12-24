@@ -824,6 +824,11 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 	// above is independent and will be drained by the wg.Wait() below.
 	if len(monitors) == 0 {
 		wg.Wait()
+		if c.mcpMetrics != nil {
+			for _, metric := range []string{"response_time", "mtta", "anomalies"} {
+				c.mcpMetrics.MonitorsNotRefreshed.WithLabelValues("legacy", metric).Set(0)
+			}
+		}
 		return res, nil
 	}
 
@@ -839,7 +844,7 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 	mctx, stopMonitors := context.WithCancel(ctx)
 	defer stopMonitors()
 	var (
-		rtFresh, mttaFresh, anomFresh, processed, deferred atomic.Int64
+		rtFresh, mttaFresh, anomFresh, processed, dequeued, deferred atomic.Int64
 	)
 	// classify records a per-monitor call error. It returns false when the
 	// worker must stop (refresh abandoned, or stopped after a rate limit).
@@ -855,6 +860,7 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 			stopMonitors()
 			return false
 		case mctx.Err() != nil:
+			deferred.Add(1)
 			return false
 		default:
 			failures.Add(1)
@@ -874,7 +880,11 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 			c.mcpMetrics.MonitorsNotRefreshed.WithLabelValues("legacy", "response_time").Set(float64(n - int(rtFresh.Load())))
 			c.mcpMetrics.MonitorsNotRefreshed.WithLabelValues("legacy", "mtta").Set(float64(n - int(mttaFresh.Load())))
 			c.mcpMetrics.MonitorsNotRefreshed.WithLabelValues("legacy", "anomalies").Set(float64(n - int(anomFresh.Load())))
-			c.mcpMetrics.CallsDeferredTotal.Add(float64(3*(k-int(processed.Load())) + 3*(n-k) + int(deferred.Load())))
+			// Calls of monitors still queued when a rate-limit reply
+			// stopped the refresh, plus calls skipped or cut off. Monitors
+			// left out by the budget share are not deferred calls; they
+			// show in monitors_not_refreshed.
+			c.mcpMetrics.CallsDeferredTotal.Add(float64(3*(k-int(dequeued.Load())) + int(deferred.Load())))
 		}
 	}()
 
@@ -893,7 +903,17 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 					if !ok {
 						return
 					}
-					processed.Add(1)
+					dequeued.Add(1)
+					// sentAny: at least one of the monitor's calls reached
+					// the server; only then does the rotation move past it.
+					sentAny := false
+					markSent := func(err error) {
+						if sentAny || errors.Is(err, ErrMCPBudgetExhausted) || (err != nil && mctx.Err() != nil) {
+							return
+						}
+						sentAny = true
+						processed.Add(1)
+					}
 					// Double-check client is still available
 					if c.mcp == nil {
 						return
@@ -927,6 +947,7 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 							report, callErr = c.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
 							return callErr
 						})
+						markSent(err)
 						if err == nil && report != nil {
 							rtVal = report.AvgResponseTime
 							rtOK = true
@@ -949,6 +970,7 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 							report, callErr = c.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
 							return callErr
 						})
+						markSent(err)
 						if err == nil && report != nil {
 							mttaVal = report.Mtta
 							mttaOK = true
@@ -964,6 +986,7 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 							anomalies, callErr = c.mcp.GetMonitorAnomalies(opCtx, uuid)
 							return callErr
 						})
+						markSent(err)
 						if err == nil {
 							anomCount = len(anomalies)
 							for _, a := range anomalies {

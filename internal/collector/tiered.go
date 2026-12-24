@@ -5,7 +5,6 @@ package collector
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 	"regexp"
 	"sync"
@@ -541,6 +540,12 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 		mttaByPeriod    = make(map[string]map[string]float64, len(coldPeriods))
 		anyReportOK     bool
 	)
+	// MCP calls run under a deadline when a budget is set, so a paused or
+	// full budget cannot hold the cold refresh (and its REST reports) for
+	// longer than half the cold interval.
+	mcpRun := newMcpCycle(ctx, t.mcpBudget, t.coldTTL)
+	defer mcpRun.stop()
+	prevCold := t.cold.Load()
 
 	for _, period := range coldPeriods {
 		dur, ok := reportDurations[period]
@@ -591,10 +596,21 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 				go func(p string, uuidArg []string) {
 					defer wg.Done()
 					var resp *hyperping.MonitorMttaResponse
-					err := t.callMcp(ctx, func(callCtx context.Context) (callErr error) {
+					err := t.callMcp(mcpRun.ctx, func(callCtx context.Context) (callErr error) {
 						resp, callErr = t.mcp.GetMonitorMtta(callCtx, from, toT, uuidArg...)
 						return callErr
 					})
+					if err != nil && !mcpRun.failed(err) {
+						// Skipped by the budget or cut off by the deadline:
+						// keep the previous window's values.
+						if prevCold != nil && prevCold.mttaByPeriod[p] != nil {
+							mu.Lock()
+							mttaByPeriod[p] = prevCold.mttaByPeriod[p]
+							mu.Unlock()
+						}
+						t.logger.Debug("cold tier mcp mtta deferred by the MCP call budget", "tier", "cold", "period", p, "error", err)
+						return
+					}
 					if err != nil || resp == nil {
 						if err != nil {
 							t.logger.Warn("cold tier mcp mtta failed", "tier", "cold", "period", p, "error", err)
@@ -622,6 +638,9 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 		}
 	}
 	wg.Wait()
+	if t.mcpMetrics != nil {
+		t.mcpMetrics.CallsDeferredTotal.Add(float64(mcpRun.deferred.Load()))
+	}
 
 	// If every report fetch failed we have no fresh report data; leave
 	// the previous snapshot pointer in place so /metrics keeps serving
@@ -776,7 +795,6 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 	if share := t.mcpBudget.CycleShare(t.warmTTL); share >= 0 {
 		anomalyN = min(n, max(0, share-1-2*len(batches)))
 	}
-	run.deferred.Add(int64(n - anomalyN))
 
 	// Global alerts fetch.
 	wg.Add(1)
@@ -869,20 +887,27 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 
 	// Anomalies: one call per monitor, starting where the previous cycle
 	// stopped so a budget-limited project refreshes every monitor in turn.
-	var anomalyOK, anomalySent atomic.Int64
+	var anomalyOK atomic.Int64
 	if anomalyN > 0 {
-		monitorChan := make(chan string, anomalyN)
+		type queued struct {
+			pos  int
+			uuid string
+		}
+		monitorChan := make(chan queued, anomalyN)
 		start := t.anomalyCursor % n
 		for i := 0; i < anomalyN; i++ {
-			monitorChan <- monitors[(start+i)%n].UUID
+			monitorChan <- queued{pos: i, uuid: monitors[(start+i)%n].UUID}
 		}
 		close(monitorChan)
+		// sentAt[i]: the call for queue position i reached the server.
+		sentAt := make([]atomic.Bool, anomalyN)
 
 		for i := 0; i < min(mcpAnomalyWorkers, anomalyN); i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for uuid := range monitorChan {
+				for q := range monitorChan {
+					uuid := q.uuid
 					if run.ctx.Err() != nil {
 						// Rate-limit stop, cycle deadline or shutdown.
 						if ctx.Err() == nil {
@@ -896,17 +921,15 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 						return callErr
 					})
 					if err != nil {
-						if errors.Is(err, ErrMCPBudgetExhausted) {
-							run.failed(err)
-							continue
+						if run.sent(err) {
+							sentAt[q.pos].Store(true)
 						}
-						anomalySent.Add(1)
 						if run.failed(err) {
 							t.logger.Debug("mcp get_monitor_anomalies failed", "tier", tier, "uuid", uuid, "error", err)
 						}
 						continue
 					}
-					anomalySent.Add(1)
+					sentAt[q.pos].Store(true)
 					anomalyOK.Add(1)
 					run.successes.Add(1)
 					maxScore := 0.0
@@ -923,7 +946,16 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 			}()
 		}
 		wg.Wait()
-		t.anomalyCursor = (start + int(anomalySent.Load())) % n
+		// The next cycle starts at the first queued monitor whose call did
+		// not go out, so no monitor is skipped; a few may be fetched twice.
+		next := anomalyN
+		for i := range sentAt {
+			if !sentAt[i].Load() {
+				next = i
+				break
+			}
+		}
+		t.anomalyCursor = (start + next) % n
 	}
 
 	res.succeeded = int(run.successes.Load())

@@ -265,12 +265,12 @@ func TestLegacyMCP_RateLimitIsNotRetriedWithBudget(t *testing.T) {
 	assert.Equal(t, 1, calls, "list_recent_alerts rate-limited once, not retried")
 }
 
-// The reported setup: 68 monitors, default budget (50/min, 500/h), 5m warm
+// The reported setup: 68 monitors, default budget (50/min, 450/h), 5m warm
 // interval, against a server enforcing Hyperping's limits (60/min, 600/h).
 // Over one simulated hour no call is rejected, and every monitor's anomaly
 // score is refreshed within the first three cycles.
 func TestWarmMCP_ReportedScenarioStaysUnderHyperpingLimits(t *testing.T) {
-	budget, clk := newFakeBudget(50, 500)
+	budget, clk := newFakeBudget(50, 450)
 	var (
 		mu       sync.Mutex
 		stamps   []time.Time
@@ -322,7 +322,125 @@ func TestWarmMCP_ReportedScenarioStaysUnderHyperpingLimits(t *testing.T) {
 		clk.mu.Unlock()
 	}
 	assert.Zero(t, rejected, "no call over Hyperping's limits")
-	assert.LessOrEqual(t, len(stamps), 500)
+	assert.LessOrEqual(t, len(stamps), 450)
 	assert.Equal(t, 0.0, notRefreshed(m, "warm", "response_time"))
-	assert.Equal(t, 36.0, notRefreshed(m, "warm", "anomalies"), "32 of 68 refreshed per cycle")
+	assert.Equal(t, 40.0, notRefreshed(m, "warm", "anomalies"), "28 of 68 refreshed per cycle")
+}
+
+// Review fixes.
+
+// Without a budget a rate-limit reply keeps the old behaviour: retried with
+// backoff, and the other monitors are still fetched.
+func TestWarmMCP_NoBudgetRateLimitDoesNotStopTheCycle(t *testing.T) {
+	rl := errors.New(`MCP error -32000: Hyperping MCP rate limit exceeded for "tools/call"`)
+	var mu sync.Mutex
+	anomalyCalls := 0
+	tr, _ := budgetedRefresher(t, newRecordingMCP(), nil, 5*time.Minute)
+	tr.mcp = hyperping.NewMCPClient(&funcMCPTransport{call: func(ctx context.Context, tool string, args map[string]any) (any, error) {
+		if tool == "get_monitor_anomalies" {
+			mu.Lock()
+			anomalyCalls++
+			mu.Unlock()
+			if args["uuid"] == "mon_000" {
+				return nil, rl
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		return newRecordingMCP().call(ctx, tool, args)
+	}})
+
+	res, err := tr.fetchMcpDataForTier(context.Background(), monitorsN(100), "warm")
+	require.NoError(t, err)
+	assert.Equal(t, 99+mcpMaxAttempts, anomalyCalls, "mon_000 retried, every other monitor fetched")
+	assert.Len(t, res.anomalyScore, 99)
+	assert.True(t, res.partial)
+}
+
+// Planned-by-design coverage limits are not "deferred"; only calls the
+// cycle meant to send and then skipped are.
+func TestWarmMCP_DeferredCountsOnlySkippedCalls(t *testing.T) {
+	budget := NewMCPBudget(1000, 3600)
+	tr, m := budgetedRefresher(t, newRecordingMCP(), budget, 20*time.Second)
+	_, err := tr.fetchMcpDataForTier(context.Background(), monitorsN(30), "warm")
+	require.NoError(t, err)
+	assert.Equal(t, 15.0, notRefreshed(m, "warm", "anomalies"))
+	assert.Equal(t, 0.0, testutil.ToFloat64(m.CallsDeferredTotal), "15 monitors left out by the share are not deferred calls")
+}
+
+// A monitor whose call never went out (cut off by a rate-limit stop) does
+// not advance the rotation: the next cycle starts with it.
+func TestWarmMCP_RotationDoesNotSkipUncalledMonitors(t *testing.T) {
+	rec := newRecordingMCP()
+	rec.latency = 5 * time.Millisecond
+	rec.failAt[3] = errors.New(`MCP error -32000: Hyperping MCP rate limit exceeded for "tools/call"`)
+	budget, _ := newFakeBudget(1000, 100000)
+	tr, _ := budgetedRefresher(t, rec, budget, time.Hour)
+	mons := monitorsN(40)
+
+	_, err := tr.fetchMcpDataForTier(context.Background(), mons, "warm")
+	require.NoError(t, err)
+	called := map[string]bool{}
+	for _, u := range rec.anomalyOf {
+		called[u] = true
+	}
+	// Every monitor before the cursor (this cycle started at 0) was called:
+	// the rotation never moves past a monitor whose call did not go out.
+	for i := 0; i < tr.anomalyCursor; i++ {
+		assert.True(t, called[mons[i].UUID], "monitor %d skipped by the rotation without a call", i)
+	}
+	assert.Less(t, tr.anomalyCursor, len(mons), "the stop left monitors for the next cycle")
+}
+
+// A call already waiting for a slot honours a pause set while it waits.
+func TestMCPBudget_WaitingCallHonoursLaterPause(t *testing.T) {
+	b := NewMCPBudget(1, 1000)
+	require.NoError(t, b.Wait(context.Background()))
+	// The next slot is a minute away; shorten the test with a custom sleep
+	// that sets a pause mid-wait.
+	var slept []time.Duration
+	clk := &fakeBudgetClock{now: time.Now()}
+	b.now = clk.Now
+	b.sleep = func(ctx context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		if len(slept) == 1 {
+			b.Pause(5 * time.Minute) // rate-limit reply arrives meanwhile
+		}
+		return clk.Sleep(ctx, d)
+	}
+	require.NoError(t, b.Wait(context.Background()))
+	require.Len(t, slept, 2, "woke up, saw the pause, waited again")
+}
+
+// The cold tier's MTTA call runs under a deadline, so a long pause cannot
+// block the cold refresh (and its REST reports) for its whole length.
+func TestColdMCP_PausedBudgetDoesNotBlockColdRefresh(t *testing.T) {
+	budget := NewMCPBudget(50, 500)
+	budget.Pause(time.Hour)
+	api := &mockAPI{}
+	tr := newTieredRefresherForTest(api)
+	tr.mcp = hyperping.NewMCPClient(&funcMCPTransport{call: newRecordingMCP().call})
+	tr.mcpBudget = budget
+	tr.coldTTL = 400 * time.Millisecond
+	tr.hot.Store(&hotSnapshot{monitors: monitorsN(3)})
+
+	done := make(chan struct{})
+	go func() { tr.refreshCold(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cold refresh blocked on the paused MCP budget")
+	}
+}
+
+func TestLegacyMCP_NoMonitorsResetsNotRefreshedGauge(t *testing.T) {
+	m := NewMCPMetrics(prometheus.NewRegistry(), "hyperping", "default")
+	c := NewCollector(legacyTestAPI(), hyperping.NewMCPClient(&funcMCPTransport{call: newRecordingMCP().call}), 20*time.Second,
+		newTestLogger(), "hyperping", WithMCPMetrics(m), WithMCPBudget(NewMCPBudget(1000, 3600)))
+	_, err := c.fetchMcpData(context.Background(), monitorsN(10))
+	require.NoError(t, err)
+	require.Equal(t, 5.0, notRefreshed(m, "legacy", "anomalies"))
+	_, err = c.fetchMcpData(context.Background(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, 0.0, notRefreshed(m, "legacy", "anomalies"))
+	assert.Equal(t, 0.0, testutil.ToFloat64(m.CallsDeferredTotal), "share-limited coverage is not deferred")
 }

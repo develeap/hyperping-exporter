@@ -105,9 +105,26 @@ func (b *MCPBudget) Wait(ctx context.Context) error {
 	b.mu.Unlock()
 
 	if d := at.Sub(now); d > 0 {
-		return b.sleep(ctx, d)
+		if err := b.sleep(ctx, d); err != nil {
+			return err
+		}
 	}
-	return ctx.Err()
+	// A rate-limit reply may have paused the budget while this call slept
+	// toward its slot: wait out the pause too (or skip if it outlasts ctx).
+	for {
+		b.mu.Lock()
+		rest := b.pausedUntil.Sub(b.now())
+		b.mu.Unlock()
+		if rest <= 0 {
+			return ctx.Err()
+		}
+		if dl, ok := ctx.Deadline(); ok && rest > time.Until(dl) {
+			return ErrMCPBudgetExhausted
+		}
+		if err := b.sleep(ctx, rest); err != nil {
+			return err
+		}
+	}
 }
 
 // Pause holds back every call until d from now, for example after the server
@@ -202,6 +219,7 @@ type mcpCycle struct {
 	parent      context.Context
 	ctx         context.Context
 	cancel      context.CancelFunc
+	paced       bool // a budget is set: a rate-limit reply stops the cycle
 	successes   atomic.Int64
 	failures    atomic.Int64
 	deferred    atomic.Int64
@@ -214,10 +232,22 @@ func newMcpCycle(parent context.Context, budget *MCPBudget, interval time.Durati
 		ctx, cancelDeadline = context.WithTimeout(parent, interval/2)
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &mcpCycle{parent: parent, ctx: ctx, cancel: func() { cancel(); cancelDeadline() }}
+	return &mcpCycle{parent: parent, ctx: ctx, cancel: func() { cancel(); cancelDeadline() }, paced: budget != nil}
 }
 
 func (r *mcpCycle) stop() { r.cancel() }
+
+// sent reports whether a call that returned err actually reached the
+// server: not skipped by the budget and not cut off by this cycle ending.
+func (r *mcpCycle) sent(err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, ErrMCPBudgetExhausted) {
+		return false
+	}
+	return r.ctx.Err() == nil || (!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded))
+}
 
 // failed records a call error and reports whether it is a real failure
 // (worth logging, marks the refresh partial). A rate-limit reply is a
@@ -231,7 +261,11 @@ func (r *mcpCycle) failed(err error) bool {
 	case isMcpRateLimited(err):
 		r.failures.Add(1)
 		r.rateLimited.Store(true)
-		r.cancel()
+		if r.paced {
+			// Without a budget the old behaviour stays: the call was
+			// retried with backoff and the other calls carry on.
+			r.cancel()
+		}
 		return true
 	case errors.Is(err, ErrMCPBudgetExhausted) || r.ctx.Err() != nil:
 		r.deferred.Add(1)

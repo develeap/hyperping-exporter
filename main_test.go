@@ -908,7 +908,7 @@ func TestParseConfig_MCPCallBudgetDefaults(t *testing.T) {
 	cfg, ok := parseConfig()
 	require.True(t, ok)
 	assert.Equal(t, 50, cfg.mcpCallsPerMinute)
-	assert.Equal(t, 500, cfg.mcpCallsPerHour)
+	assert.Equal(t, 450, cfg.mcpCallsPerHour)
 }
 
 func TestParseConfig_MCPCallBudgetFlagBeatsEnv(t *testing.T) {

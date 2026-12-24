@@ -7,14 +7,17 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **MCP call budget** per project: `--mcp-calls-per-minute` (default 50) and
-  `--mcp-calls-per-hour` (default 500), env `HYPERPING_MCP_CALLS_PER_MINUTE` /
+  `--mcp-calls-per-hour` (default 450), env `HYPERPING_MCP_CALLS_PER_MINUTE` /
   `HYPERPING_MCP_CALLS_PER_HOUR`, Helm `config.mcpCallsPerMinute` /
   `config.mcpCallsPerHour`. Hyperping allows 60 MCP tool calls a minute and
   600 an hour per project; every MCP call of a project (legacy, warm, cold)
-  is paced inside these limits. `0` disables a limit.
+  is paced inside these limits. MCP calls also count toward the 800/h REST
+  quota; with tiered defaults REST plus MCP stays under it, legacy mode's
+  REST calls alone are about 480/h. `0` disables a limit.
 - `hyperping_mcp_monitors_not_refreshed{tier,metric}` (monitors whose
   per-monitor MCP value was not refreshed in the last refresh) and
-  `hyperping_mcp_calls_deferred_total` (calls the budget held back).
+  `hyperping_mcp_calls_deferred_total` (planned calls skipped for lack of
+  budget before the refresh deadline, or after a rate-limit stop).
 
 ### Changed
 
@@ -27,12 +30,14 @@ All notable changes to this project will be documented in this file.
   allows and the next refresh continues from there. With the default 5m warm
   interval a 68-monitor project refreshes each anomaly score about every
   10–15 minutes; legacy mode (3 calls per monitor, no list calls) takes
-  about 35 minutes, so use tiered mode for large projects. Dashboards show older values, not
+  about an hour, so use tiered mode for large projects. Dashboards show older values, not
   gaps; watch `hyperping_mcp_monitors_not_refreshed`. A longer `--warm-ttl`
   or a higher budget refreshes more per cycle.
 - An MCP rate-limit reply is no longer retried within the refresh: the
   remaining MCP calls of that refresh are skipped and the budget pauses for
-  the server's `retry_after_seconds` (or a minute). Without a budget
+  the server's `retry_after_seconds` (or a minute). The cold tier's MCP call
+  runs under a deadline of half the cold interval and keeps the previous
+  values when skipped. Without a budget
   (`0`/`0`) the previous retry with backoff applies.
 - `mcp_partial` and `hyperping_mcp_partial_refresh_total` count MCP errors
   only; monitors left for a later refresh because of the budget are counted
