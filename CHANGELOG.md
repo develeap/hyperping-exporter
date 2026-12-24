@@ -4,6 +4,39 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **The exporter reads each project's REST quota from Hyperping.** Every
+  response's `ratelimit` header (the production form
+  `limit=800, remaining=537, reset=790` and the documented form
+  `"800-in-1hr"; r=640; t=2293`) is exported as
+  `hyperping_api_rate_limit_limit`, `hyperping_api_rate_limit_remaining`
+  and `hyperping_api_rate_limit_reset_seconds`. The server counts every
+  client of the project, so this holds across restarts, rolling updates and
+  replicas. If the first 10 responses carry no header it understands, the
+  exporter logs one warning with the value it received.
+- **MCP calls yield to REST.** MCP calls count toward the REST quota. Before
+  each one, the exporter keeps back what its own REST calls (the up/down
+  data) are projected to need until the quota resets, plus 2% of the limit;
+  for the first 10 minutes after a start it assumes at least 6 REST calls a
+  minute, so a restart late in a quota window cannot let MCP take the rest.
+  When there is no room left, MCP calls are skipped until the reset (values
+  stay stale, counted in `hyperping_mcp_calls_deferred_total`), with one
+  warning when that starts and one line when it ends.
+- Legacy cache mode warns, once the first response shows the project's real
+  quota, when its projected REST calls (5 list calls plus one per report
+  period, every `--cache-ttl`) plus its MCP budget don't fit, and says
+  whether REST alone is over. A raised quota gives no warning.
+
+### Changed
+
+- Response time and MTTA are fetched with one call each for the whole
+  project, as the tools ask, instead of one per 50 monitors (batches only
+  above 1000 monitors). A full warm refresh costs N + 3 calls, leaving 2
+  more calls per refresh for anomalies at 68 monitors.
+- The quota is read by wrapping each project's finished SDK transport from
+  the outside, so the SDK's TLS profile and API-key handling stay its own.
+
 ## [1.10.0] - 2026-12-24
 
 ### Added

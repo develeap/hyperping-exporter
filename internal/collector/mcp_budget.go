@@ -35,6 +35,7 @@ type MCPBudget struct {
 	windows     []*budgetWindow
 	perHour     int
 	pausedUntil time.Time
+	quota       *APIQuota // project REST quota; MCP calls only spend what REST can spare
 	// rlStreak counts rate-limit replies in a row that carried no
 	// retry-after; each doubles the default pause.
 	rlStreak int
@@ -77,6 +78,11 @@ func (b *MCPBudget) Wait(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		// An abandoned call must not take a slot.
 		return err
+	}
+	if ok, _ := b.quota.takeMCP(); !ok {
+		// The project's REST quota (MCP calls count toward it) has no room
+		// beyond what REST needs: skip, keeping the stale value.
+		return ErrMCPBudgetExhausted
 	}
 	b.mu.Lock()
 	now := b.now()
@@ -141,6 +147,15 @@ func (b *MCPBudget) Pause(d time.Duration) {
 	if until := b.now().Add(d); until.After(b.pausedUntil) {
 		b.pausedUntil = until
 	}
+}
+
+// WithQuota makes the budget hold MCP calls back when the project's REST
+// quota (shared with MCP) has no room beyond what REST still needs.
+func (b *MCPBudget) WithQuota(q *APIQuota) *MCPBudget {
+	if b != nil {
+		b.quota = q
+	}
+	return b
 }
 
 // maxRateLimitPause caps the escalating pause used when a rate-limit reply
@@ -258,10 +273,11 @@ func serverRetryAfter(err error) (time.Duration, bool) {
 
 const (
 	// mcpUUIDBatchSize is how many monitor uuids go into one list call
-	// (get_monitor_response_time, get_monitor_mtta). Hyperping documents no
-	// maximum for monitor_uuids; 50 stays well under the 100-item limit it
-	// documents for its other list parameters.
-	mcpUUIDBatchSize = 50
+	// (get_monitor_response_time, get_monitor_mtta). The tools' own
+	// descriptions say to pass every monitor in a single call, and the
+	// server accepts a whole project; this only caps the request size for
+	// very large projects.
+	mcpUUIDBatchSize = 1000
 	// mcpAnomalyWorkers bounds concurrent per-monitor anomaly calls.
 	mcpAnomalyWorkers = 10
 )
