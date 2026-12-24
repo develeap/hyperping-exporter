@@ -11,22 +11,35 @@ All notable changes to this project will be documented in this file.
   `limit=800, remaining=537, reset=790` and the documented form
   `"800-in-1hr"; r=640; t=2293`) is exported as
   `hyperping_api_rate_limit_limit`, `hyperping_api_rate_limit_remaining`
-  and `hyperping_api_rate_limit_reset_seconds`. The server counts every
-  client of the project, so this holds across restarts, rolling updates and
-  replicas. If the first 10 responses carry no header it understands, the
-  exporter logs one warning with the value it received.
+  and `hyperping_api_rate_limit_reset_timestamp_seconds`, absent until a
+  header has been read. The server counts every client of the project, so
+  this holds across restarts and rolling updates. If the first 10 responses
+  carry no header it understands, the exporter logs one warning with the
+  value it received.
 - **MCP calls yield to REST.** MCP calls count toward the REST quota. Before
-  each one, the exporter keeps back what its own REST calls (the up/down
-  data) are projected to need until the quota resets, plus 2% of the limit;
+  each one, the exporter keeps back what REST (the up/down data) is
+  projected to need until the quota resets, plus 2% of the limit. The rate
+  is the larger of its own REST calls and the project-wide usage seen in
+  the headers beyond its own MCP calls (other pods and clients of the key);
   for the first 10 minutes after a start it assumes at least 6 REST calls a
   minute, so a restart late in a quota window cannot let MCP take the rest.
+  This applies even with both MCP limits at `0`.
   When there is no room left, MCP calls are skipped until the reset (values
   stay stale, counted in `hyperping_mcp_calls_deferred_total`), with one
   warning when that starts and one line when it ends.
 - Legacy cache mode warns, once the first response shows the project's real
   quota, when its projected REST calls (5 list calls plus one per report
-  period, every `--cache-ttl`) plus its MCP budget don't fit, and says
-  whether REST alone is over. A raised quota gives no warning.
+  period, every `--cache-ttl`) plus the MCP calls it actually makes (its
+  per-refresh budget share, capped by the hourly budget) don't fit, and
+  says whether REST alone is over. A default install and a raised quota
+  give no warning. It also warns at startup when `--cache-ttl` is so short
+  that a refresh can't afford one monitor's MCP calls.
+- `hyperping_mcp_oldest_value_age_seconds{tier,metric}`: age of the oldest
+  per-monitor MCP value, bounded in steady state and growing when MCP is
+  starved. Alert on this instead of `hyperping_mcp_monitors_not_refreshed`,
+  which is non-zero by design on large projects.
+- A custom `--mcp-url` (or project `mcpUrl`) outside Hyperping logs a
+  startup warning: that host receives the project's API key.
 
 ### Changed
 
@@ -36,6 +49,23 @@ All notable changes to this project will be documented in this file.
   more calls per refresh for anomalies at 68 monitors.
 - The quota is read by wrapping each project's finished SDK transport from
   the outside, so the SDK's TLS profile and API-key handling stay its own.
+- Paused monitors get no per-monitor MCP calls; the budget goes to active
+  monitors.
+- A failing MCP call (not a budget skip) is logged at WARN, once per tool
+  and tier every 10 minutes, instead of only at Debug.
+
+### Fixed
+
+- A failed cold-tier MTTA call (for example a 429) keeps the previous
+  window's values, like a skipped one, instead of dropping every monitor's
+  `hyperping_monitor_mtta_seconds{period=...}` until the next success.
+- OTLP push no longer keeps sending MTTA for monitors that were deleted.
+
+### Security
+
+- The API and MCP clients no longer follow redirects. The SDK sets the API
+  key on every request without pinning the host, so a cross-host redirect
+  would have carried the key to the other host.
 
 ## [1.10.0] - 2026-12-24
 

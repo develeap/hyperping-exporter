@@ -27,8 +27,12 @@ func TestLogLegacyQuota(t *testing.T) {
 		limit int
 		want  string // "" = no output
 	}{
-		// (5+3)*60 = 480 REST + 450 MCP = 930 > 800: MCP will be held back.
-		{"default quota", big, legacyCfg(), 800, "MCP calls will be held back"},
+		// Default install: 480 REST, and legacy's realized MCP is 1 monitor
+		// (3 calls) per 60s refresh = 180/h, not the 450 ceiling: 660 fits.
+		{"default install", big, legacyCfg(), 800, ""},
+		// A big hourly budget: legacy spends up to Hyperping's 600 MCP
+		// calls an hour, and 480 + 600 > 800.
+		{"big mcp budget", big, func() config { c := legacyCfg(); c.mcpCallsPerHour = 2000; return c }(), 800, "MCP calls will be held back"},
 		// Same project on a 2000/h quota: fine.
 		{"raised quota", big, legacyCfg(), 2000, ""},
 		// 360 REST + 300 MCP = 660 <= 800.
@@ -51,5 +55,35 @@ func TestLogLegacyQuota(t *testing.T) {
 		assert.Contains(t, out, `"level":"WARN"`, tc.name)
 		assert.Contains(t, out, `"project":"`+tc.p.ID+`"`, tc.name)
 		assert.Contains(t, out, "cache-mode=tiered", tc.name)
+	}
+}
+
+// With a very short --cache-ttl a legacy refresh's budget share is too
+// small for even one monitor's 3 MCP calls: say so instead of silently
+// emitting no per-monitor MCP data.
+func TestLogLegacyMCPCoverage(t *testing.T) {
+	short := legacyCfg()
+	short.cacheTTL = 30 * time.Second
+	short.projects = []projectConfig{{ID: "a"}, {ID: "b", MCPCallsPerHour: intp(2000)}}
+	var buf strings.Builder
+	logLegacyMCPCoverage(short, jsonLoggerTo(&buf))
+	out := buf.String()
+	assert.Contains(t, out, `"project":"a"`)
+	assert.NotContains(t, out, `"project":"b"`, "a bigger budget covers a monitor per refresh")
+	assert.Contains(t, out, "no per-monitor MCP")
+
+	for name, cfg := range map[string]config{
+		"default 60s": func() config { c := legacyCfg(); c.projects = []projectConfig{{ID: "a"}}; return c }(),
+		"tiered":      func() config { c := short; c.cacheMode = "tiered"; return c }(),
+		"unpaced": func() config {
+			c := short
+			c.mcpCallsPerMinute, c.mcpCallsPerHour = 0, 0
+			c.projects = []projectConfig{{ID: "a"}}
+			return c
+		}(),
+	} {
+		buf.Reset()
+		logLegacyMCPCoverage(cfg, jsonLoggerTo(&buf))
+		assert.Empty(t, buf.String(), name)
 	}
 }

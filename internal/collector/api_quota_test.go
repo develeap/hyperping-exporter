@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -45,6 +44,7 @@ func newTestQuota(t *testing.T) (*APIQuota, *prometheus.Registry, *fakeBudgetClo
 	t.Helper()
 	reg := prometheus.NewRegistry()
 	q := NewAPIQuota(reg, "hyperping", "proj")
+	q.registry = reg
 	clk := &fakeBudgetClock{now: time.Now()}
 	q.now = clk.Now
 	return q, reg, clk
@@ -64,9 +64,68 @@ func TestAPIQuota_TransportReadsHeaderAndExportsGauges(t *testing.T) {
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 
-	assert.Equal(t, 800.0, testutil.ToFloat64(q.limitG))
-	assert.Equal(t, 640.0, testutil.ToFloat64(q.remainingG))
-	assert.Equal(t, 2293.0, testutil.ToFloat64(q.resetG))
+	reg := q.registry
+	assert.Equal(t, 800.0, mustGather(t, reg, "hyperping_api_rate_limit_limit"))
+	assert.Equal(t, 640.0, mustGather(t, reg, "hyperping_api_rate_limit_remaining"))
+	// reset is a timestamp: it stays right between responses.
+	reset := mustGather(t, reg, "hyperping_api_rate_limit_reset_timestamp_seconds")
+	assert.InDelta(t, float64(q.now().Add(2293*time.Second).Unix()), reset, 2)
+}
+
+func gatherValue(t *testing.T, reg *prometheus.Registry, name string) (float64, bool) {
+	t.Helper()
+	mfs, err := reg.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == name && len(mf.GetMetric()) > 0 {
+			return mf.GetMetric()[0].GetGauge().GetValue(), true
+		}
+	}
+	return 0, false
+}
+
+func mustGather(t *testing.T, reg *prometheus.Registry, name string) float64 {
+	t.Helper()
+	v, ok := gatherValue(t, reg, name)
+	require.True(t, ok, "%s not exported", name)
+	return v
+}
+
+// Before the first parsable header the quota series are absent, not 0: a
+// "remaining < N" rule must not fire at every start, and absent() can tell
+// "never read" apart.
+func TestAPIQuota_NoSeriesBeforeFirstHeader(t *testing.T) {
+	q, reg, _ := newTestQuota(t)
+	for _, name := range []string{"hyperping_api_rate_limit_limit", "hyperping_api_rate_limit_remaining", "hyperping_api_rate_limit_reset_timestamp_seconds"} {
+		_, ok := gatherValue(t, reg, name)
+		assert.False(t, ok, name)
+	}
+	q.observe(800, 700, time.Hour)
+	_, ok := gatherValue(t, reg, "hyperping_api_rate_limit_remaining")
+	assert.True(t, ok)
+}
+
+// With several pods (or other clients) on one key, the server's remaining
+// count drops faster than this process's own REST calls explain. The
+// reserve follows the project-wide non-MCP rate, so pods can't spend what
+// each other's REST calls need.
+func TestAPIQuota_ReserveFollowsProjectWideUsage(t *testing.T) {
+	q, _, clk := newTestQuota(t)
+	rem := 800
+	for i := 0; i < 11; i++ {
+		q.recordREST() // own: 1 REST call a minute
+		q.observe(800, rem, time.Duration(50-i)*time.Minute)
+		rem -= 11 // the server counts 11 a minute: another pod is busy
+		_ = clk.Sleep(context.Background(), time.Minute)
+	}
+	// 10 minutes of history. Own REST alone (1/min) would reserve 25+16;
+	// the project-wide rate (11/min) reserves 275+16 = 291 for 25 minutes.
+	q.observe(800, 280, 25*time.Minute)
+	ok, _ := q.takeMCP()
+	assert.False(t, ok, "280 left < 291 needed by the project's REST traffic")
+	q.observe(800, 320, 25*time.Minute)
+	ok, _ = q.takeMCP()
+	assert.True(t, ok)
 }
 
 func TestAPIQuota_NoHeaderChangesNothing(t *testing.T) {
@@ -120,16 +179,33 @@ func TestAPIQuota_PlentyOfQuotaNeverHolds(t *testing.T) {
 	}
 }
 
-// The budget asks the quota before taking a slot: a held call is skipped
-// (stale value kept, counted as deferred) and uses no budget slot.
-func TestMCPBudget_HonoursAPIQuota(t *testing.T) {
+// The quota is asked before the budget: a held call is skipped (stale
+// value kept, counted as deferred) and uses no budget slot.
+func TestCallMcp_HonoursAPIQuota(t *testing.T) {
 	q, _, _ := newTestQuota(t)
 	q.observe(800, 3, time.Hour)
 	b, _ := newFakeBudget(1, 1000)
-	b.WithQuota(q)
-	err := b.Wait(context.Background())
+	called := false
+	err := callMcpWithBackoff(context.Background(), newTestLogger(), time.Millisecond, b, q, func(context.Context) error { called = true; return nil })
 	assert.True(t, errors.Is(err, ErrMCPBudgetExhausted), "%v", err)
+	assert.False(t, called)
 	assert.Empty(t, b.windows[0].stamps, "no slot used")
+}
+
+// Turning pacing off (0/0, no budget) does not turn off the REST yield:
+// unpaced MCP must not exhaust the quota the up/down data needs.
+func TestCallMcp_NoBudgetStillHonoursAPIQuota(t *testing.T) {
+	q, _, _ := newTestQuota(t)
+	q.observe(800, 3, time.Hour)
+	called := false
+	err := callMcpWithBackoff(context.Background(), newTestLogger(), time.Millisecond, nil, q, func(context.Context) error { called = true; return nil })
+	assert.True(t, errors.Is(err, ErrMCPBudgetExhausted), "%v", err)
+	assert.False(t, called)
+
+	q.observe(800, 700, time.Hour)
+	err = callMcpWithBackoff(context.Background(), newTestLogger(), time.Millisecond, nil, q, func(context.Context) error { called = true; return nil })
+	assert.NoError(t, err)
+	assert.True(t, called)
 }
 
 func TestAPIQuota_OnFirstObservationOnce(t *testing.T) {

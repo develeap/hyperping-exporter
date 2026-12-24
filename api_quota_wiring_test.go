@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hyperping/hyperping-go"
@@ -75,4 +77,49 @@ func TestAPIQuota_ThroughSDKMCPTransport(t *testing.T) {
 
 	assert.Equal(t, "Bearer sk_test", gotAuth)
 	assert.Equal(t, 537.0, gaugeValue(t, reg, "hyperping_api_rate_limit_remaining"))
+}
+
+// Neither client follows redirects: the SDK sets the API key on every
+// request with no host pinning, so a cross-host 3xx would carry it.
+func TestProjectClients_DoNotFollowRedirects(t *testing.T) {
+	var leaked atomic.Bool
+	other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			leaked.Store(true)
+		}
+	}))
+	defer other.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer redirect.Close()
+
+	q := collector.NewAPIQuota(prometheus.NewRegistry(), "hyperping", "p")
+	c := newProjectAPIClient("sk_test", q, hyperping.WithBaseURL(redirect.URL), hyperping.WithNoCircuitBreaker(), hyperping.WithMaxRetries(0))
+	_, _ = c.ListMonitors(context.Background())
+	tr, err := newProjectMCPTransport("sk_test", redirect.URL, q)
+	require.NoError(t, err)
+	_, _ = tr.Initialize(context.Background())
+
+	assert.False(t, leaked.Load(), "the API key followed a redirect to another host")
+}
+
+// A custom --mcp-url (or per-project mcpUrl) outside Hyperping receives the
+// project's API key: warn at startup.
+func TestLogCustomMCPURL(t *testing.T) {
+	cfg := config{projects: []projectConfig{
+		{ID: "default"},
+		{ID: "hp", MCPURL: "https://api.hyperping.io/v1/mcp"},
+		{ID: "hp2", MCPURL: "https://mcp.hyperping.com/v1/mcp"},
+		{ID: "dev", MCPURL: "http://localhost:8080/mcp"},
+		{ID: "proxy", MCPURL: "https://mcp-proxy.example.com/v1/mcp"},
+		{ID: "trick", MCPURL: "https://hyperping.io.evil.example/mcp"},
+	}}
+	var buf strings.Builder
+	logCustomMCPURL(cfg, jsonLoggerTo(&buf))
+	out := buf.String()
+	assert.Equal(t, 2, strings.Count(out, `"level":"WARN"`), out)
+	assert.Contains(t, out, `"project":"proxy"`)
+	assert.Contains(t, out, `"project":"trick"`)
+	assert.Contains(t, out, "mcp-proxy.example.com")
 }

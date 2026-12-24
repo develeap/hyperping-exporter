@@ -1099,6 +1099,8 @@ func run() int {
 	// log lines, not Prometheus metrics.
 	logEffectiveTierConfig(cfg, logger)
 	logDeadPeriods(cfg, logger)
+	logLegacyMCPCoverage(cfg, logger)
+	logCustomMCPURL(cfg, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -1291,7 +1293,8 @@ func buildCollectors(cfg config, registry *prometheus.Registry, logger *slog.Log
 			// The budget also yields to the REST quota (MCP calls count
 			// toward it), read from the server: restarts and replicas
 			// included.
-			collector.WithMCPBudget(collector.NewMCPBudget(effectiveMCPCallBudget(q.project, cfg)).WithQuota(q.quota)),
+			collector.WithMCPBudget(collector.NewMCPBudget(effectiveMCPCallBudget(q.project, cfg))),
+			collector.WithAPIQuota(q.quota),
 		}
 		if cfg.cacheMode == "tiered" {
 			hot, warm, cold := effectiveTierTTLs(q.project, cfg)
@@ -1372,13 +1375,40 @@ func newPooledTransport() *http.Transport {
 	}
 }
 
+// noRedirects stops the clients from following redirects. The SDK sets the
+// API key on every request without pinning the host, so a cross-host 3xx
+// would carry the key; Hyperping's API does not redirect.
+func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+// logCustomMCPURL warns, per project, when the MCP URL points outside
+// Hyperping (and is not localhost): that host receives the project's API key.
+func logCustomMCPURL(cfg config, logger *slog.Logger) {
+	for _, p := range cfg.projects {
+		if p.MCPURL == "" {
+			continue
+		}
+		u, err := url.Parse(p.MCPURL)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(u.Hostname())
+		if host == "localhost" || host == "127.0.0.1" || host == "::1" ||
+			host == "hyperping.io" || strings.HasSuffix(host, ".hyperping.io") ||
+			host == "hyperping.com" || strings.HasSuffix(host, ".hyperping.com") {
+			continue
+		}
+		logger.Warn("custom MCP URL outside Hyperping: this host receives the project's API key on every MCP call",
+			"project", p.ID, "mcp_host", host)
+	}
+}
+
 // newProjectAPIClient builds a project's REST client whose responses feed
 // q. The SDK wraps the given client's transport with its TLS profile and
 // the API key; the quota observer then wraps the finished chain from the
 // outside, so the SDK's transport stays untouched. One http.Client per
 // project: the SDK binds the API key to it.
 func newProjectAPIClient(apiKey string, q *collector.APIQuota, opts ...hyperping.Option) *hyperping.Client {
-	hc := &http.Client{Timeout: hyperping.DefaultTimeout, Transport: newPooledTransport()}
+	hc := &http.Client{Timeout: hyperping.DefaultTimeout, Transport: newPooledTransport(), CheckRedirect: noRedirects}
 	c := hyperping.NewClient(apiKey, append(opts, hyperping.WithHTTPClient(hc))...)
 	hc.Transport = q.Transport(hc.Transport, true)
 	return c
@@ -1386,7 +1416,7 @@ func newProjectAPIClient(apiKey string, q *collector.APIQuota, opts ...hyperping
 
 // newProjectMCPTransport is the MCP counterpart of newProjectAPIClient.
 func newProjectMCPTransport(apiKey, mcpURL string, q *collector.APIQuota) (*hyperping.McpTransport, error) {
-	hc := &http.Client{Timeout: hyperping.DefaultMCPTimeout, Transport: newPooledTransport()}
+	hc := &http.Client{Timeout: hyperping.DefaultMCPTimeout, Transport: newPooledTransport(), CheckRedirect: noRedirects}
 	t, err := hyperping.NewMcpTransport(apiKey, mcpURL, hyperping.WithMCPHTTPClient(hc))
 	if err != nil {
 		return nil, err
@@ -1404,6 +1434,45 @@ const hyperpingMCPCallsPerHour = 600
 // and incidents (more if a list paginates).
 const legacyRESTCallsPerRefresh = 5
 
+// legacyMCPCallsPerHour is the most MCP calls legacy mode makes for p in an
+// hour: each refresh covers as many monitors (3 calls each) as its budget
+// share allows, capped by the hourly budget and Hyperping's own 600. Without
+// a budget (0/0) it is Hyperping's 600.
+func legacyMCPCallsPerHour(p projectConfig, cfg config) int {
+	perMin, perHour := effectiveMCPCallBudget(p, cfg)
+	b := collector.NewMCPBudget(perMin, perHour)
+	if b == nil {
+		return hyperpingMCPCallsPerHour
+	}
+	calls := hyperpingMCPCallsPerHour
+	if share := b.CycleShare(cfg.cacheTTL); share >= 0 {
+		calls = 3 * max(0, (share-1)/3) * int(time.Hour/cfg.cacheTTL)
+	}
+	if perHour > 0 {
+		calls = min(calls, perHour)
+	}
+	return min(calls, hyperpingMCPCallsPerHour)
+}
+
+// logLegacyMCPCoverage warns, per project, when legacy mode's per-refresh
+// budget share cannot cover even one monitor's 3 MCP calls (a very short
+// --cache-ttl or a small hourly budget), so no per-monitor MCP data would be
+// fetched at all.
+func logLegacyMCPCoverage(cfg config, logger *slog.Logger) {
+	if cfg.cacheMode == "tiered" || cfg.cacheTTL <= 0 {
+		return
+	}
+	for _, p := range cfg.projects {
+		perMin, perHour := effectiveMCPCallBudget(p, cfg)
+		share := collector.NewMCPBudget(perMin, perHour).CycleShare(cfg.cacheTTL)
+		if share < 0 || (share-1)/3 > 0 {
+			continue
+		}
+		logger.Warn("legacy cache mode: each refresh's MCP budget share is too small for one monitor's 3 calls, so no per-monitor MCP data (response time, MTTA, anomalies) is fetched; use --cache-mode=tiered, raise --cache-ttl or mcpCallsPerHour",
+			"project", p.ID, "cache_ttl", cfg.cacheTTL.String(), "mcp_calls_per_hour", perHour, "calls_per_refresh", share)
+	}
+}
+
 // logLegacyQuota compares legacy mode's projected hourly calls for project
 // p with the project's real REST quota (limit, from the first `ratelimit`
 // header) and warns when they don't fit. MCP calls count toward the quota;
@@ -1415,10 +1484,7 @@ func logLegacyQuota(p projectConfig, cfg config, limit int, logger *slog.Logger)
 		return
 	}
 	rest := (legacyRESTCallsPerRefresh + max(len(p.Periods), 1)) * int(time.Hour/cfg.cacheTTL)
-	_, mcp := effectiveMCPCallBudget(p, cfg)
-	if mcp <= 0 || mcp > hyperpingMCPCallsPerHour {
-		mcp = hyperpingMCPCallsPerHour
-	}
+	mcp := legacyMCPCallsPerHour(p, cfg)
 	fields := []any{
 		"project", p.ID, "quota_per_hour", limit, "cache_ttl", cfg.cacheTTL.String(),
 		"rest_calls_per_hour", rest, "mcp_calls_per_hour", mcp,

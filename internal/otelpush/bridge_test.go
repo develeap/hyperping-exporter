@@ -582,3 +582,22 @@ func TestBridge_URLAttributeStripsUserinfo(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "https://example.com/x", v.AsString())
 }
+
+// MTTA is emitted only for monitors still in the snapshot: a deleted
+// monitor's stale MTTA (kept in the MCP maps) must not keep being pushed.
+func TestBridge_MTTAOnlyForCurrentMonitors(t *testing.T) {
+	snap := collector.Snapshot{
+		Monitors:     []hyperping.Monitor{{UUID: "m1", Name: "Prod/web", Status: "up"}},
+		MttaIndex:    map[string]float64{"m1": 30, "deleted": 99},
+		MttaByPeriod: map[string]map[string]float64{"7d": {"m1": 40, "deleted": 99}},
+		ScrapeOK:     true,
+	}
+	src := &fakeSource{snap: snap, project: "prod"}
+	rm := bridgeFixture(t, []otelpush.CollectorSource{src}, "hyperping")
+
+	mtta := findMetric(rm, "hyperping_monitor_mtta_seconds")
+	require.NotNil(t, mtta)
+	assert.Equal(t, 2, dataPointCount(mtta), "m1 for 24h and 7d only")
+	_, found := findDPByAttr(gaugeDataPoints(mtta), "uuid", "deleted")
+	assert.False(t, found)
+}

@@ -59,6 +59,8 @@ type tieredRefresher struct {
 	// mcpBudget paces the project's MCP calls (shared with the Collector);
 	// nil means no pacing.
 	mcpBudget *MCPBudget
+	apiQuota  *APIQuota
+	mcpWarn   warnLimiter
 	// anomalyCursor rotates which monitors a budget-limited warm refresh
 	// covers first; guarded by warmMu.
 	anomalyCursor int
@@ -231,6 +233,7 @@ func newTieredRefresher(c *Collector, hotTTL, warmTTL, coldTTL time.Duration) *t
 		startedAt:      time.Now(),
 		mcpBackoffBase: c.mcpBackoffBase,
 		mcpBudget:      c.mcpBudget,
+		apiQuota:       c.apiQuota,
 		// Default *Disabled to zero (i.e. all tiers enabled). NewCollector
 		// flips warm/cold *Disabled to true only when the Collector's
 		// WithTierEnable option set the corresponding *Enabled flag to
@@ -600,20 +603,21 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 						resp, callErr = t.mcp.GetMonitorMtta(callCtx, from, toT, uuidArg...)
 						return callErr
 					})
-					if err != nil && !mcpRun.failed(err) {
-						// Skipped by the budget or cut off by the deadline:
-						// keep the previous window's values.
+					if err != nil || resp == nil {
+						// Failed, skipped by the budget or cut off by the
+						// deadline: keep the previous window's values so
+						// the series don't vanish until the next success.
 						if prevCold != nil && prevCold.mttaByPeriod[p] != nil {
 							mu.Lock()
 							mttaByPeriod[p] = prevCold.mttaByPeriod[p]
 							mu.Unlock()
 						}
-						t.logger.Debug("cold tier mcp mtta deferred by the MCP call budget", "tier", "cold", "period", p, "error", err)
-						return
-					}
-					if err != nil || resp == nil {
-						if err != nil {
-							t.logger.Warn("cold tier mcp mtta failed", "tier", "cold", "period", p, "error", err)
+						switch {
+						case err == nil:
+						case mcpRun.failed(err):
+							t.warnMcpFailure("cold", "get_monitor_mtta", len(uuidArg), err, "period", p)
+						default:
+							t.logger.Debug("cold tier mcp mtta deferred by the MCP call budget", "tier", "cold", "period", p, "error", err)
 						}
 						return
 					}
@@ -692,8 +696,13 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 	)
 }
 
+// warnMcpFailure logs a failed MCP call, rate-limited per tier and tool.
+func (t *tieredRefresher) warnMcpFailure(tier, tool string, monitors int, err error, extra ...any) {
+	logMcpFailure(t.logger, &t.mcpWarn, tier, tool, monitors, err, extra...)
+}
+
 func (t *tieredRefresher) callMcp(ctx context.Context, call func(ctx context.Context) error) error {
-	return callMcpWithBackoff(ctx, t.logger, t.mcpBackoffBase, t.mcpBudget, call)
+	return callMcpWithBackoff(ctx, t.logger, t.mcpBackoffBase, t.mcpBudget, t.apiQuota, call)
 }
 
 // currentMonitorUUIDs returns the monitor UUIDs from the most recently
@@ -781,6 +790,28 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 	run := newMcpCycle(ctx, t.mcpBudget, t.warmTTL)
 	defer run.stop()
 
+	// Paused monitors produce no new data: no anomaly calls for them.
+	active := make([]hyperping.Monitor, 0, n)
+	allUUIDs := make([]string, 0, n)
+	for _, m := range monitors {
+		allUUIDs = append(allUUIDs, m.UUID)
+		if !m.Paused {
+			active = append(active, m)
+		}
+	}
+	activeUUIDs := make([]string, 0, len(active))
+	for _, m := range active {
+		activeUUIDs = append(activeUUIDs, m.UUID)
+	}
+	var fresh *MCPFreshness
+	if t.mcpMetrics != nil {
+		fresh = t.mcpMetrics.Freshness
+	}
+	fresh.track(tier, "response_time", allUUIDs)
+	fresh.track(tier, "mtta", allUUIDs)
+	fresh.track(tier, "anomalies", activeUUIDs)
+	na := len(active)
+
 	var (
 		mu sync.Mutex
 		wg sync.WaitGroup
@@ -791,9 +822,9 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 	// then one anomalies call per monitor for as many monitors as the
 	// cycle's budget share leaves room for.
 	batches := chunkMonitorUUIDs(monitors, mcpUUIDBatchSize)
-	anomalyN := n
+	anomalyN := na
 	if share := t.mcpBudget.CycleShare(t.warmTTL); share >= 0 {
-		anomalyN = min(n, max(0, share-1-2*len(batches)))
+		anomalyN = min(na, max(0, share-1-2*len(batches)))
 	}
 
 	// Global alerts fetch.
@@ -838,7 +869,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 				if err != nil {
 					rtStale.Add(int64(len(uuids)))
 					if run.failed(err) {
-						t.logger.Debug("mcp get_monitor_response_time failed", "tier", tier, "monitors", len(uuids), "error", err)
+						t.warnMcpFailure(tier, "get_monitor_response_time", len(uuids), err)
 					}
 				} else {
 					run.successes.Add(1)
@@ -848,6 +879,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 						for _, e := range report.Monitors {
 							if _, ok := want[e.UUID]; ok {
 								res.responseTime[e.UUID] = e.AvgResponseTime
+								fresh.mark(tier, "response_time", e.UUID)
 							}
 						}
 						mu.Unlock()
@@ -865,11 +897,13 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 				if err != nil {
 					mttaStale.Add(int64(len(uuids)))
 					if run.failed(err) {
-						t.logger.Debug("mcp get_monitor_mtta failed", "tier", tier, "monitors", len(uuids), "error", err)
+						t.warnMcpFailure(tier, "get_monitor_mtta", len(uuids), err)
 					}
 					continue
 				}
 				run.successes.Add(1)
+				// No entry means no acknowledged alerts: still current.
+				fresh.mark(tier, "mtta", uuids...)
 				if mttaReport != nil {
 					want := uuidSet(uuids)
 					mu.Lock()
@@ -894,9 +928,9 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 			uuid string
 		}
 		monitorChan := make(chan queued, anomalyN)
-		start := t.anomalyCursor % n
+		start := t.anomalyCursor % na
 		for i := 0; i < anomalyN; i++ {
-			monitorChan <- queued{pos: i, uuid: monitors[(start+i)%n].UUID}
+			monitorChan <- queued{pos: i, uuid: active[(start+i)%na].UUID}
 		}
 		close(monitorChan)
 		// sentAt[i]: the call for queue position i reached the server.
@@ -925,7 +959,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 							sentAt[q.pos].Store(true)
 						}
 						if run.failed(err) {
-							t.logger.Debug("mcp get_monitor_anomalies failed", "tier", tier, "uuid", uuid, "error", err)
+							t.warnMcpFailure(tier, "get_monitor_anomalies", 1, err, "uuid", uuid)
 						}
 						continue
 					}
@@ -942,6 +976,7 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 					res.anomalyCount[uuid] = len(anomalies)
 					res.anomalyScore[uuid] = maxScore
 					mu.Unlock()
+					fresh.mark(tier, "anomalies", uuid)
 				}
 			}()
 		}
@@ -955,19 +990,19 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 				break
 			}
 		}
-		t.anomalyCursor = (start + next) % n
+		t.anomalyCursor = (start + next) % na
 	}
 
 	res.succeeded = int(run.successes.Load())
 	if t.mcpMetrics != nil {
 		t.mcpMetrics.MonitorsNotRefreshed.WithLabelValues(tier, "response_time").Set(float64(rtStale.Load()))
 		t.mcpMetrics.MonitorsNotRefreshed.WithLabelValues(tier, "mtta").Set(float64(mttaStale.Load()))
-		t.mcpMetrics.MonitorsNotRefreshed.WithLabelValues(tier, "anomalies").Set(float64(n - int(anomalyOK.Load())))
+		t.mcpMetrics.MonitorsNotRefreshed.WithLabelValues(tier, "anomalies").Set(float64(na - int(anomalyOK.Load())))
 		t.mcpMetrics.CallsDeferredTotal.Add(float64(run.deferred.Load()))
 	}
-	if ok := int(anomalyOK.Load()); ok < n && ctx.Err() == nil {
+	if ok := int(anomalyOK.Load()); ok < na && ctx.Err() == nil {
 		t.logger.Info("mcp anomalies refreshed for part of the monitors; the rest keep their previous value and are refreshed in turn",
-			"tier", tier, "refreshed", ok, "monitors", n, "rate_limited", run.rateLimited.Load())
+			"tier", tier, "refreshed", ok, "monitors", na, "rate_limited", run.rateLimited.Load())
 	}
 	if run.failures.Load() > 0 {
 		res.partial = true

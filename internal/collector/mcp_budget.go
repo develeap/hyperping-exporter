@@ -6,6 +6,7 @@ package collector
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"sync"
@@ -35,7 +36,6 @@ type MCPBudget struct {
 	windows     []*budgetWindow
 	perHour     int
 	pausedUntil time.Time
-	quota       *APIQuota // project REST quota; MCP calls only spend what REST can spare
 	// rlStreak counts rate-limit replies in a row that carried no
 	// retry-after; each doubles the default pause.
 	rlStreak int
@@ -78,11 +78,6 @@ func (b *MCPBudget) Wait(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		// An abandoned call must not take a slot.
 		return err
-	}
-	if ok, _ := b.quota.takeMCP(); !ok {
-		// The project's REST quota (MCP calls count toward it) has no room
-		// beyond what REST needs: skip, keeping the stale value.
-		return ErrMCPBudgetExhausted
 	}
 	b.mu.Lock()
 	now := b.now()
@@ -147,15 +142,6 @@ func (b *MCPBudget) Pause(d time.Duration) {
 	if until := b.now().Add(d); until.After(b.pausedUntil) {
 		b.pausedUntil = until
 	}
-}
-
-// WithQuota makes the budget hold MCP calls back when the project's REST
-// quota (shared with MCP) has no room beyond what REST still needs.
-func (b *MCPBudget) WithQuota(q *APIQuota) *MCPBudget {
-	if b != nil {
-		b.quota = q
-	}
-	return b
 }
 
 // maxRateLimitPause caps the escalating pause used when a rate-limit reply
@@ -366,4 +352,38 @@ func uuidSet(uuids []string) map[string]struct{} {
 		set[u] = struct{}{}
 	}
 	return set
+}
+
+// mcpFailureWarnEvery bounds how often one tool's failures on one tier are
+// logged at WARN; the rest go to Debug.
+const mcpFailureWarnEvery = 10 * time.Minute
+
+// warnLimiter lets a message through once per key per interval.
+type warnLimiter struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+func (w *warnLimiter) allow(key string, now time.Time) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.last == nil {
+		w.last = map[string]time.Time{}
+	}
+	if t, ok := w.last[key]; ok && now.Sub(t) < mcpFailureWarnEvery {
+		return false
+	}
+	w.last[key] = now
+	return true
+}
+
+// logMcpFailure logs a failed (not skipped) MCP call: WARN at most once per
+// tier and tool every mcpFailureWarnEvery, Debug otherwise.
+func logMcpFailure(logger *slog.Logger, w *warnLimiter, tier, tool string, monitors int, err error, extra ...any) {
+	args := append([]any{"tier", tier, "tool", tool, "monitors", monitors, "error", err}, extra...)
+	if w.allow(tier+"/"+tool, time.Now()) {
+		logger.Warn("mcp call failed", append(args, "note", "values kept from the previous refresh; further failures of this call are logged at debug for 10m")...)
+		return
+	}
+	logger.Debug("mcp call failed", args...)
 }

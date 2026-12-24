@@ -112,6 +112,14 @@ func WithMCPBudget(b *MCPBudget) Option {
 	}
 }
 
+// WithAPIQuota makes the collector's MCP calls yield to the project's REST
+// quota (MCP calls count toward it), with or without a call budget.
+func WithAPIQuota(q *APIQuota) Option {
+	return func(c *Collector) {
+		c.apiQuota = q
+	}
+}
+
 // WithProject sets the value of the `project` constLabel emitted on every
 // metric Desc this Collector produces. Empty string collapses to "default"
 // so legacy single-project deployments still see a stable label set on
@@ -435,6 +443,8 @@ type Collector struct {
 	mcpBackoffBase time.Duration
 	// mcpBudget paces this project's MCP calls; nil means no pacing.
 	mcpBudget *MCPBudget
+	apiQuota  *APIQuota
+	mcpWarn   warnLimiter
 	// legacyMcpCursor rotates which monitors a budget-limited legacy
 	// refresh covers first; guarded by the refresh being serialised.
 	legacyMcpCursor int
@@ -679,7 +689,7 @@ const (
 // Other errors, and the final rate-limit error, are returned as-is. The
 // backoff sleep ends as soon as ctx does.
 func (c *Collector) callMcp(ctx context.Context, call func(ctx context.Context) error) error {
-	return callMcpWithBackoff(ctx, c.logger, c.mcpBackoffBase, c.mcpBudget, call)
+	return callMcpWithBackoff(ctx, c.logger, c.mcpBackoffBase, c.mcpBudget, c.apiQuota, call)
 }
 
 // callMcpWithBackoff is the shared implementation behind Collector.callMcp
@@ -690,11 +700,20 @@ func (c *Collector) callMcp(ctx context.Context, call func(ctx context.Context) 
 // retried: the budget is paused for the server's retry-after (or a minute,
 // doubling for each such reply in a row up to 16) and the error returned, so a refresh stops spending calls the server
 // would reject.
-func callMcpWithBackoff(ctx context.Context, logger *slog.Logger, base time.Duration, budget *MCPBudget, call func(ctx context.Context) error) error {
+func callMcpWithBackoff(ctx context.Context, logger *slog.Logger, base time.Duration, budget *MCPBudget, quota *APIQuota, call func(ctx context.Context) error) error {
 	if base <= 0 {
 		base = defaultMcpBackoff
 	}
 	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// The project's REST quota (MCP calls count toward it) comes
+		// first, with or without a budget: MCP only spends what REST can
+		// spare. A held call is skipped and keeps its stale value.
+		if ok, _ := quota.takeMCP(); !ok {
+			return ErrMCPBudgetExhausted
+		}
 		if err := budget.Wait(ctx); err != nil {
 			return err
 		}
@@ -822,6 +841,24 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 		mu.Unlock()
 	}()
 
+	// Paused monitors produce no new data: no per-monitor calls for them.
+	var fresh *MCPFreshness
+	if c.mcpMetrics != nil {
+		fresh = c.mcpMetrics.Freshness
+	}
+	active := make([]hyperping.Monitor, 0, len(monitors))
+	activeUUIDs := make([]string, 0, len(monitors))
+	for _, m := range monitors {
+		if !m.Paused {
+			active = append(active, m)
+			activeUUIDs = append(activeUUIDs, m.UUID)
+		}
+	}
+	monitors = active
+	for _, metric := range []string{"response_time", "mtta", "anomalies"} {
+		fresh.track("legacy", metric, activeUUIDs)
+	}
+
 	// 2. Fetch per-monitor metrics using a worker pool. Skip the pool entirely
 	// when there are no monitors to process; the alert-fetch goroutine added
 	// above is independent and will be drained by the wg.Wait() below.
@@ -867,7 +904,7 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 			return false
 		default:
 			failures.Add(1)
-			c.logger.Debug("failed to fetch "+what, "uuid", uuid, "error", err)
+			logMcpFailure(c.logger, &c.mcpWarn, "legacy", what, 1, err, "uuid", uuid)
 			return true
 		}
 	}
@@ -954,7 +991,8 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 						if err == nil && report != nil {
 							rtVal = report.AvgResponseTime
 							rtOK = true
-						} else if err != nil && !classify(err, "response time", uuid) {
+							fresh.mark("legacy", "response_time", uuid)
+						} else if err != nil && !classify(err, "get_monitor_response_time", uuid) {
 							return
 						}
 					}
@@ -977,7 +1015,8 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 						if err == nil && report != nil {
 							mttaVal = report.Mtta
 							mttaOK = true
-						} else if err != nil && !classify(err, "mtta", uuid) {
+							fresh.mark("legacy", "mtta", uuid)
+						} else if err != nil && !classify(err, "get_monitor_mtta", uuid) {
 							return
 						}
 					}
@@ -998,7 +1037,8 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 								}
 							}
 							anomOK = true
-						} else if !classify(err, "anomalies", uuid) {
+							fresh.mark("legacy", "anomalies", uuid)
+						} else if !classify(err, "get_monitor_anomalies", uuid) {
 							return
 						}
 					}

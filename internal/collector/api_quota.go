@@ -39,7 +39,21 @@ type APIQuota struct {
 	unparsed                  int
 	lastUnparsed              string
 
-	limitG, remainingG, resetG prometheus.Gauge
+	// Project-wide usage, from successive headers in one window: what the
+	// server counted beyond this process's own MCP calls (its REST calls,
+	// other pods, other clients of the key).
+	lastHdrRemaining int
+	lastHdrResetAt   time.Time
+	mcpSinceHdr      int
+	used             []usedSample
+
+	registry                   *prometheus.Registry // tests only
+	limitD, remainingD, resetD *prometheus.Desc
+}
+
+type usedSample struct {
+	at time.Time
+	n  int
 }
 
 // minRESTPerMinute is the REST rate the reserve assumes until restRateWindow
@@ -51,22 +65,44 @@ const minRESTPerMinute = 6
 // measured to project what REST still needs before the quota resets.
 const restRateWindow = 10 * time.Minute
 
-// NewAPIQuota registers the per-project quota gauges and returns a tracker.
+// NewAPIQuota registers the per-project quota series and returns a tracker.
+// The series are exported only once a `ratelimit` header has been parsed,
+// so they are absent (not 0) until the quota is actually known.
 func NewAPIQuota(registry *prometheus.Registry, namespace, project string) *APIQuota {
 	cl := prometheus.Labels{"project": resolveProjectID(project)}
-	g := func(name, help string) prometheus.Gauge {
-		return prometheus.NewGauge(prometheus.GaugeOpts{Namespace: namespace, Subsystem: "api_rate_limit", Name: name, Help: help, ConstLabels: cl})
+	d := func(name, help string) *prometheus.Desc {
+		return prometheus.NewDesc(prometheus.BuildFQName(namespace, "api_rate_limit", name), help, nil, cl)
 	}
 	q := &APIQuota{
 		now:        time.Now,
-		limitG:     g("limit", "Hyperping REST quota of the project per window, from the `ratelimit` response header (800 an hour by default). MCP calls count toward it."),
-		remainingG: g("remaining", "Requests left in the project's current Hyperping REST quota window, from the `ratelimit` response header. Counts every client of the project, not only this exporter."),
-		resetG:     g("reset_seconds", "Seconds until the project's Hyperping REST quota window resets, from the `ratelimit` response header."),
+		limitD:     d("limit", "Hyperping REST quota of the project per window, from the `ratelimit` response header (800 an hour by default). MCP calls count toward it. Absent until a header has been read."),
+		remainingD: d("remaining", "Requests left in the project's Hyperping REST quota window as of the last response, from the `ratelimit` header. Counts every client of the project. Absent until a header has been read."),
+		resetD:     d("reset_timestamp_seconds", "Unix time at which the project's Hyperping REST quota window resets, from the last response's `ratelimit` header. Absent until a header has been read."),
 	}
 	if registry != nil {
-		registry.MustRegister(q.limitG, q.remainingG, q.resetG)
+		registry.MustRegister(q)
 	}
 	return q
+}
+
+// Describe implements prometheus.Collector.
+func (q *APIQuota) Describe(ch chan<- *prometheus.Desc) {
+	ch <- q.limitD
+	ch <- q.remainingD
+	ch <- q.resetD
+}
+
+// Collect implements prometheus.Collector: nothing until the first header.
+func (q *APIQuota) Collect(ch chan<- prometheus.Metric) {
+	q.mu.Lock()
+	seen, limit, remaining, resetAt := q.parsedAny, q.limit, q.lastHdrRemaining, q.resetAt
+	q.mu.Unlock()
+	if !seen {
+		return
+	}
+	ch <- prometheus.MustNewConstMetric(q.limitD, prometheus.GaugeValue, float64(limit))
+	ch <- prometheus.MustNewConstMetric(q.remainingD, prometheus.GaugeValue, float64(remaining))
+	ch <- prometheus.MustNewConstMetric(q.resetD, prometheus.GaugeValue, float64(resetAt.Unix()))
 }
 
 // WithLogger sets where hold/resume transitions are logged.
@@ -206,23 +242,45 @@ func (q *APIQuota) recordREST() {
 
 func (q *APIQuota) observe(limit, remaining int, reset time.Duration) {
 	q.mu.Lock()
-	q.seen, q.limit, q.remaining, q.resetAt = true, limit, remaining, q.now().Add(reset)
+	now := q.now()
+	resetAt := now.Add(reset)
+	// Same window as the previous header (reset time unchanged within a
+	// minute, count not refilled): what the server counted in between,
+	// minus this process's own MCP calls, is the project's other traffic.
+	if q.parsedAny && remaining <= q.lastHdrRemaining && absDuration(resetAt.Sub(q.lastHdrResetAt)) < time.Minute {
+		if other := q.lastHdrRemaining - remaining - q.mcpSinceHdr; other > 0 {
+			q.used = append(q.used, usedSample{at: now, n: other})
+		}
+	}
+	cut := 0
+	for cut < len(q.used) && now.Sub(q.used[cut].at) > restRateWindow {
+		cut++
+	}
+	q.used = q.used[cut:]
+	q.seen, q.parsedAny, q.limit, q.remaining, q.resetAt = true, true, limit, remaining, resetAt
+	q.lastHdrRemaining, q.lastHdrResetAt, q.mcpSinceHdr = remaining, resetAt, 0
 	var first func(int)
 	if !q.firstDone && q.onFirst != nil {
 		first, q.firstDone = q.onFirst, true
 	}
 	q.mu.Unlock()
-	q.limitG.Set(float64(limit))
-	q.remainingG.Set(float64(remaining))
-	q.resetG.Set(reset.Seconds())
 	if first != nil {
 		first(limit)
 	}
 }
 
-// restReserveLocked is what the exporter's own REST calls are projected to
-// need before the window resets, plus a margin (2% of the limit, at least 5)
-// for other clients and rounding.
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+// restReserveLocked is what REST is projected to need before the window
+// resets, plus a margin (2% of the limit, at least 5) for rounding. The rate
+// is the larger of this process's own REST calls and the project-wide
+// non-MCP usage seen in the headers (other pods and clients of the key),
+// and at least minRESTPerMinute until restRateWindow of history exists.
 func (q *APIQuota) restReserveLocked(now time.Time) int {
 	span := restRateWindow
 	if len(q.rest) > 0 {
@@ -236,6 +294,14 @@ func (q *APIQuota) restReserveLocked(now time.Time) int {
 	}
 	untilReset := q.resetAt.Sub(now)
 	perSecond := float64(n) / span.Seconds()
+	if len(q.used) > 0 {
+		total := 0
+		for _, u := range q.used {
+			total += u.n
+		}
+		usedSpan := min(restRateWindow, max(now.Sub(q.used[0].at), time.Minute))
+		perSecond = max(perSecond, float64(total)/usedSpan.Seconds())
+	}
 	if q.firstREST.IsZero() || now.Sub(q.firstREST) < restRateWindow {
 		perSecond = max(perSecond, minRESTPerMinute/60.0)
 	}
@@ -260,6 +326,7 @@ func (q *APIQuota) takeMCP() (ok bool, wait time.Duration) {
 		ok = q.remaining > reserve
 		if ok {
 			q.remaining--
+			q.mcpSinceHdr++
 		} else {
 			wait = q.resetAt.Sub(now)
 		}

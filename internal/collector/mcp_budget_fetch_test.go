@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -442,4 +443,110 @@ func TestLegacyMCP_NoMonitorsResetsNotRefreshedGauge(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0.0, notRefreshed(m, "legacy", "anomalies"))
 	assert.Equal(t, 0.0, testutil.ToFloat64(m.CallsDeferredTotal), "share-limited coverage is not deferred")
+}
+
+// A failed cold MTTA call (for example a 429) keeps the previous window's
+// values, like a skipped one: the snapshot is still published because the
+// reports succeeded, and the mtta_seconds{period} series must not vanish.
+func TestColdMCP_FailedMttaKeepsPreviousValues(t *testing.T) {
+	api := &mockAPI{}
+	tr := newTieredRefresherForTest(api)
+	tr.periods = []string{"7d"}
+	tr.mcp = hyperping.NewMCPClient(&funcMCPTransport{call: func(context.Context, string, map[string]any) (any, error) {
+		return nil, errors.New("MCP error -32000: internal error")
+	}})
+	tr.hot.Store(&hotSnapshot{monitors: monitorsN(2)})
+	tr.cold.Store(&coldSnapshot{mttaByPeriod: map[string]map[string]float64{"7d": {"mon_000": 42, "mon_001": 7}}})
+
+	tr.refreshCold(context.Background())
+
+	got := tr.cold.Load()
+	require.NotNil(t, got)
+	assert.Equal(t, map[string]float64{"mon_000": 42, "mon_001": 7}, got.mttaByPeriod["7d"])
+}
+
+// A real MCP failure (not a budget skip) is a WARN, at most once per tool
+// and tier every mcpFailureWarnEvery; a whole-project batch failure must not
+// hide in a Debug line.
+func TestWarmMCP_FailureWarnsRateLimited(t *testing.T) {
+	var buf strings.Builder
+	tr, _ := budgetedRefresher(t, newRecordingMCP(), nil, 5*time.Minute)
+	tr.logger = jsonTestLogger(&buf)
+	tr.mcp = hyperping.NewMCPClient(&funcMCPTransport{call: func(ctx context.Context, tool string, args map[string]any) (any, error) {
+		if tool == "get_monitor_response_time" {
+			return nil, errors.New("MCP error -32603: internal error")
+		}
+		return newRecordingMCP().call(ctx, tool, args)
+	}})
+	for i := 0; i < 3; i++ {
+		_, err := tr.fetchMcpDataForTier(context.Background(), monitorsN(5), "warm")
+		require.NoError(t, err)
+	}
+	out := buf.String()
+	assert.Equal(t, 1, strings.Count(out, `"msg":"mcp call failed"`), out)
+	assert.Contains(t, out, `"tool":"get_monitor_response_time"`)
+	assert.Contains(t, out, `"level":"WARN"`)
+}
+
+// hyperping_mcp_oldest_value_age_seconds{tier,metric} is the age of the
+// oldest per-monitor MCP value: it tells "refreshed in turn, by design"
+// (bounded) from "starved" (growing), which monitors_not_refreshed can't.
+func TestWarmMCP_OldestValueAge(t *testing.T) {
+	budget := NewMCPBudget(1000, 3600)
+	tr, m := budgetedRefresher(t, newRecordingMCP(), budget, 20*time.Second)
+	clk := &fakeBudgetClock{now: time.Now()}
+	m.Freshness.now = clk.Now
+	mons := monitorsN(30)
+	age := func(metric string) float64 {
+		v, ok := m.Freshness.oldestAge("warm", metric)
+		require.True(t, ok, metric)
+		return v.Seconds()
+	}
+
+	_, err := tr.fetchMcpDataForTier(context.Background(), mons, "warm") // anomalies 0-14
+	require.NoError(t, err)
+	_ = clk.Sleep(context.Background(), 5*time.Minute)
+	_, err = tr.fetchMcpDataForTier(context.Background(), mons, "warm") // anomalies 15-29
+	require.NoError(t, err)
+	_ = clk.Sleep(context.Background(), time.Minute)
+	assert.InDelta(t, 360, age("anomalies"), 1, "monitors 0-14 refreshed 6 minutes ago")
+	assert.InDelta(t, 60, age("response_time"), 1, "one call refreshes every monitor")
+
+	_, err = tr.fetchMcpDataForTier(context.Background(), mons, "warm") // anomalies 0-14 again
+	require.NoError(t, err)
+	assert.InDelta(t, 60, age("anomalies"), 1)
+
+	// A deleted monitor no longer counts.
+	_ = clk.Sleep(context.Background(), time.Hour)
+	_, err = tr.fetchMcpDataForTier(context.Background(), mons[:1], "warm")
+	require.NoError(t, err)
+	assert.InDelta(t, 0, age("anomalies"), 1)
+}
+
+// Paused monitors produce no new data: they get no anomaly calls, and the
+// budget goes to active ones.
+func TestWarmMCP_PausedMonitorsGetNoAnomalyCalls(t *testing.T) {
+	rec := newRecordingMCP()
+	tr, m := budgetedRefresher(t, rec, nil, 5*time.Minute)
+	mons := monitorsN(6)
+	mons[1].Paused = true
+	mons[4].Paused = true
+	_, err := tr.fetchMcpDataForTier(context.Background(), mons, "warm")
+	require.NoError(t, err)
+	assert.Equal(t, 4, rec.count("get_monitor_anomalies"))
+	for _, u := range rec.anomalyOf {
+		assert.NotContains(t, []string{"mon_001", "mon_004"}, u)
+	}
+	assert.Equal(t, 0.0, notRefreshed(m, "warm", "anomalies"))
+}
+
+func TestLegacyMCP_PausedMonitorsAreSkipped(t *testing.T) {
+	rec := newRecordingMCP()
+	c := NewCollector(legacyTestAPI(), hyperping.NewMCPClient(&funcMCPTransport{call: rec.call}), 20*time.Second, newTestLogger(), "hyperping")
+	mons := monitorsN(3)
+	mons[0].Paused = true
+	_, err := c.fetchMcpData(context.Background(), mons)
+	require.NoError(t, err)
+	assert.Equal(t, 2, rec.count("get_monitor_anomalies"))
+	assert.Equal(t, 2, rec.count("get_monitor_response_time"))
 }
