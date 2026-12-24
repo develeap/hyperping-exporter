@@ -22,8 +22,26 @@ All notable changes to this project will be documented in this file.
 - Helm chart 1.9.0 (appVersion 1.9.0): OTLP push values and wiring
   (`otlp.*`), `config.disableMetricsEndpoint`, a render fixture for
   `serviceMonitor` combined with `disableMetricsEndpoint=true`, and probe
-  strategy guidance for push-only mode. The chart is unreleased until the
-  `chart-v1.9.0` tag is pushed.
+  strategy guidance for push-only mode.
+- Chart: `otlp.headersSecretRef {name,key}` sets `OTEL_EXPORTER_OTLP_HEADERS`
+  from a Secret, so OTLP credentials no longer appear as a CLI argument in
+  the Pod spec (`otlp.headers` still works but is not recommended for
+  credentials; setting both aborts the render).
+- Chart: `extraEnv` and `extraEnvFrom` pass extra environment variables
+  through (chart-managed variables cannot be redefined).
+- Chart: TLS and basic auth for the metrics endpoint via
+  `config.webConfigSecret {name,key,tls,basicAuth}`, mounted read-only and
+  passed as `--web.config.file`. `tls: true` switches probes and the
+  ServiceMonitor to HTTPS; `basicAuth: true` switches probes to
+  `tcpSocket`. `serviceMonitor.tlsConfig` and `serviceMonitor.basicAuth` are
+  passed through. `config.webConfigFile` alone is still rejected, now with a
+  message pointing to `config.webConfigSecret.name`.
+- `--periods` flag (env `HYPERPING_PERIODS`) and chart `config.periods` set
+  the SLA report windows in single-key mode (allowed: `24h,7d,30d,90d,365d`).
+  Not valid together with `--projects-file`, where periods stay per project.
+- `OTEL_EXPORTER_OTLP_METRICS_HEADERS` is honoured and takes precedence over
+  `OTEL_EXPORTER_OTLP_HEADERS`; `--otlp-protocol=http/protobuf` (the spec
+  value) is accepted as `http`.
 - **Grafana SRE dashboard** (`deploy/grafana/dashboards/sre-mcp.json`, uid `hyperping-sre-mcp`) surfacing MCP-derived metrics: per-monitor response time, fleet p95, MTTA distribution, anomaly score top-N, the `hyperping:fleet:anomalies_high` recording rule, and the `hyperping_alerts` snapshot. Closes the visibility gap left after v1.4.0 added MCP-derived alerts (`HyperpingMonitorAnomalyHigh`, `HyperpingMonitorMTTAHigh`) without panels for the underlying metrics. Requires `--mcp-url`.
 - CI now runs `goreleaser check` and a snapshot build on every pull request
   (`Release dry-run`) and lints the workflows with actionlint, so release
@@ -39,6 +57,24 @@ All notable changes to this project will be documented in this file.
 
 - Push-only mode (`--disable-metrics-endpoint`) now exports over OTLP the API-client and MCP internal metrics, `build_info`, `project_ready` and `exporter_tier_disabled`, with the same names and labels as `/metrics`. `process_*` and `go_*` are intentionally not exported. A Prometheus gather error is reported through the OTel error handler and no longer stops the OTLP export.
 - Chart: `scrapeAnnotations` is now automatic when unset: the `prometheus.io/*` Pod annotations are rendered unless `serviceMonitor.enabled` is true, so enabling the ServiceMonitor no longer scrapes the Pod twice. Set `true` or `false` explicitly to override. No existing values stop rendering.
+- **Single-key mode reports `24h,7d,30d` again by default** (1.8.x reported
+  only `24h`, so `hyperping_tenant_health_score` and every 7d/30d SLA series
+  were missing). This restores the 1.7.x behaviour and its extra cold-tier
+  API calls; opt out with `--periods=24h`. Projects-file mode keeps its
+  per-project default of `24h`.
+- Legacy cache mode publishes REST data (monitors, healthchecks, outages,
+  maintenance, incidents) as soon as it is fetched, before MCP data, and the
+  whole refresh is capped at `--cache-ttl`. A hung MCP server no longer
+  delays `hyperping_monitor_up`; a refresh that hits the deadline counts as
+  partial (`hyperping_mcp_partial_refresh_total`).
+- `--mcp-url` (and per-project `mcpUrl`) must be `https://<host>` or
+  `http://localhost[:port]`; lookalike hosts such as `http://localhost.evil.com`
+  are rejected.
+- The `monitor_info` `url` label is capped at 256 bytes.
+- OTLP `data_age_seconds` carries the `period` attribute like `/metrics`, and
+  `exporter_tier_disabled` follows `--namespace`.
+- `.github/CODEOWNERS` added; SECURITY.md lists the supported versions and
+  private vulnerability reporting.
 - `hyperping_cache_ttl_seconds` reports the effective hot TTL in tiered mode.
 - The Hyperping API client now comes from the official module
   `github.com/hyperping/hyperping-go` v0.11.0 (was
@@ -80,6 +116,13 @@ All notable changes to this project will be documented in this file.
 - Tiered mode: a failing `ListOutages` keeps the previous outage set for at
   most 5 consecutive hot ticks; after that the set is dropped and
   `hyperping_scrape_success` is 0 until it recovers.
+- `--cache-ttl` <= 0 (and tier TTLs <= 0 in tiered mode) exits with an
+  error instead of panicking.
+- OTLP endpoints given as URLs (`http://host:4318`, as in
+  `OTEL_EXPORTER_OTLP_ENDPOINT`) failed; they now work, and HTTP gets
+  `/v1/metrics` appended per the spec.
+- MCP calls retry on rate limiting (429): up to 3 attempts with exponential
+  backoff from 500ms capped at 5s, honouring `Retry-After`.
 - Tiered mode: MCP calls (warm and cold) now back off on 429 like legacy mode.
 - Tiered mode: `hyperping_scrape_success` now reflects the latest HOT
   refresh attempt (it stayed 1 while a stale snapshot was served).
