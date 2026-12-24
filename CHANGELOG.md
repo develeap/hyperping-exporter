@@ -78,15 +78,6 @@ All notable changes to this project will be documented in this file.
   window's values, like a skipped one, instead of dropping every monitor's
   `hyperping_monitor_mtta_seconds{period=...}` until the next success.
 - OTLP push no longer keeps sending MTTA for monitors that were deleted.
-
-### Security
-
-- The API and MCP clients no longer follow redirects. The SDK sets the API
-  key on every request without pinning the host, so a cross-host redirect
-  would have carried the key to the other host.
-
-### Fixed (chart, alerts, docs)
-
 - Chart: an MCP budget value that is not a non-negative integer
   (`--set-string config.mcpCallsPerMinute=fifty`, a negative or a fraction,
   globally or per project) fails the render. Sprig's `int` turned it into
@@ -106,8 +97,11 @@ All notable changes to this project will be documented in this file.
   series-per-monitor figure, the old 300 req/min assumption and stale
   version numbers.
 
-### Security (chart, URLs, OTLP)
+### Security
 
+- The API and MCP clients no longer follow redirects. The SDK sets the API
+  key on every request without pinning the host, so a cross-host redirect
+  would have carried the key to the other host.
 - Monitor `url` label: a `#` or `?` inside a password
   (`https://user:pa#ss@host/p`) no longer leaks `https://user:pa`; userinfo
   is stripped before the query and fragment are cut.
