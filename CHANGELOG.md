@@ -37,13 +37,17 @@ All notable changes to this project will be documented in this file.
   or a higher budget refreshes more per cycle.
 - An MCP rate-limit reply is no longer retried within the refresh: the
   remaining MCP calls of that refresh are skipped and the budget pauses for
-  the server's `retry_after_seconds` (or a minute). The cold tier's MCP call
+  the server's `retry_after_seconds`; without one, a minute, doubled for
+  each such reply in a row up to 16 minutes. The cold tier's MCP call
   runs under a deadline of half the cold interval and keeps the previous
   values when skipped. Without a budget
   (`0`/`0`) the previous retry with backoff applies.
-- `mcp_partial` and `hyperping_mcp_partial_refresh_total` count MCP errors
-  only; monitors left for a later refresh because of the budget are counted
-  by `hyperping_mcp_monitors_not_refreshed`.
+- **Behavior change:** `mcp_partial` (log field) and
+  `hyperping_mcp_partial_refresh_total` now count MCP errors only. A refresh
+  that covers only part of the monitors because of the budget is not
+  partial, so dashboards or alerts keyed on these will not fire for it; use
+  `hyperping_mcp_monitors_not_refreshed` to see monitors whose values are
+  older than this refresh.
 
 ### Fixed
 

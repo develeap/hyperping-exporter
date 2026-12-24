@@ -140,3 +140,28 @@ func TestRetryAfterFromError(t *testing.T) {
 	assert.Equal(t, 17*time.Second, retryAfterFromError(errors.New(`MCP error -32000: rate limit exceeded for "tools/call" {"retry_after_seconds": 17}`)))
 	assert.Equal(t, time.Minute, retryAfterFromError(errors.New("MCP error -32000: Hyperping MCP rate limit exceeded for \"tools/call\"")))
 }
+
+// A rate-limit reply without retry_after_seconds pauses a minute; each
+// further such reply in a row doubles the pause (the hourly cap may be the
+// one hit), up to 16 minutes. A successful call resets it; a server-given
+// retry-after is always used as is.
+func TestMCPBudget_RateLimitPauseEscalates(t *testing.T) {
+	b, clk := newFakeBudget(1000, 100000)
+	bare := errors.New(`MCP error -32000: Hyperping MCP rate limit exceeded for "tools/call"`)
+	pauseFor := func() time.Duration { return b.pausedUntil.Sub(clk.Now()) }
+
+	for _, want := range []time.Duration{1, 2, 4, 8, 16, 16} {
+		b.RateLimited(bare)
+		assert.Equal(t, want*time.Minute, pauseFor())
+		_ = clk.Sleep(context.Background(), pauseFor())
+	}
+	b.Succeeded()
+	b.RateLimited(bare)
+	assert.Equal(t, time.Minute, pauseFor(), "a success resets the escalation")
+	_ = clk.Sleep(context.Background(), pauseFor())
+
+	b.RateLimited(bare)
+	_ = clk.Sleep(context.Background(), pauseFor())
+	b.RateLimited(errors.New(`MCP error -32000: rate limit exceeded {"retry_after_seconds": 17}`))
+	assert.Equal(t, 17*time.Second, pauseFor(), "server retry-after wins")
+}

@@ -35,8 +35,11 @@ type MCPBudget struct {
 	windows     []*budgetWindow
 	perHour     int
 	pausedUntil time.Time
-	now         func() time.Time
-	sleep       func(ctx context.Context, d time.Duration) error
+	// rlStreak counts rate-limit replies in a row that carried no
+	// retry-after; each doubles the default pause.
+	rlStreak int
+	now      func() time.Time
+	sleep    func(ctx context.Context, d time.Duration) error
 }
 
 type budgetWindow struct {
@@ -140,6 +143,39 @@ func (b *MCPBudget) Pause(d time.Duration) {
 	}
 }
 
+// maxRateLimitPause caps the escalating pause used when a rate-limit reply
+// says nothing about when to retry: 1, 2, 4, 8, then 16 minutes.
+const maxRateLimitPause = 16 * time.Minute
+
+// RateLimited pauses the budget after a rate-limit reply: for the server's
+// retry-after when the reply carries one, otherwise for a minute, doubled
+// for each such reply in a row (the hourly cap may be the one hit).
+func (b *MCPBudget) RateLimited(err error) {
+	if b == nil {
+		return
+	}
+	d, ok := serverRetryAfter(err)
+	b.mu.Lock()
+	if ok {
+		b.rlStreak = 0
+	} else {
+		d = min(time.Minute<<min(b.rlStreak, 4), maxRateLimitPause)
+		b.rlStreak++
+	}
+	b.mu.Unlock()
+	b.Pause(d)
+}
+
+// Succeeded resets the rate-limit pause escalation.
+func (b *MCPBudget) Succeeded() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.rlStreak = 0
+	b.mu.Unlock()
+}
+
 // cycleShareFraction is the part of the hourly budget a repeating refresh
 // may plan to spend, leaving room for the other tiers of the same project
 // (cold tier, alerts) and for other MCP clients using the same key.
@@ -189,16 +225,24 @@ var reRetryAfter = regexp.MustCompile(`retry_after_seconds\D{0,5}(\d+)`)
 // retry_after_seconds when present, otherwise one minute, which always frees
 // the per-minute window.
 func retryAfterFromError(err error) time.Duration {
+	if d, ok := serverRetryAfter(err); ok {
+		return d
+	}
+	return time.Minute
+}
+
+// serverRetryAfter returns the retry-after the server put in err, if any.
+func serverRetryAfter(err error) (time.Duration, bool) {
 	var apiErr *hyperping.APIError
 	if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
-		return time.Duration(apiErr.RetryAfter) * time.Second
+		return time.Duration(apiErr.RetryAfter) * time.Second, true
 	}
 	if m := reRetryAfter.FindStringSubmatch(err.Error()); m != nil {
 		if s, convErr := strconv.Atoi(m[1]); convErr == nil && s > 0 {
-			return time.Duration(s) * time.Second
+			return time.Duration(s) * time.Second, true
 		}
 	}
-	return time.Minute
+	return 0, false
 }
 
 const (

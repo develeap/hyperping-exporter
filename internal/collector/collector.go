@@ -687,8 +687,8 @@ func (c *Collector) callMcp(ctx context.Context, call func(ctx context.Context) 
 //
 // With a budget, every call first waits for a slot (ErrMCPBudgetExhausted
 // when none is free before ctx's deadline), and a rate-limit reply is not
-// retried: the budget is paused for the server's retry-after (or a minute)
-// and the error returned, so a refresh stops spending calls the server
+// retried: the budget is paused for the server's retry-after (or a minute,
+// doubling for each such reply in a row up to 16) and the error returned, so a refresh stops spending calls the server
 // would reject.
 func callMcpWithBackoff(ctx context.Context, logger *slog.Logger, base time.Duration, budget *MCPBudget, call func(ctx context.Context) error) error {
 	if base <= 0 {
@@ -702,8 +702,11 @@ func callMcpWithBackoff(ctx context.Context, logger *slog.Logger, base time.Dura
 		err := call(opCtx)
 		cancel()
 		if err != nil && budget != nil && isMcpRateLimited(err) {
-			budget.Pause(retryAfterFromError(err))
+			budget.RateLimited(err)
 			return err
+		}
+		if err == nil {
+			budget.Succeeded()
 		}
 		if err == nil || !isMcpRateLimited(err) || attempt >= mcpMaxAttempts || ctx.Err() != nil {
 			return err
