@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-24
+
 ### Added
 
 - **MCP call budget** per project: `--mcp-calls-per-minute` (default 50) and
@@ -55,7 +57,6 @@ All notable changes to this project will be documented in this file.
   (about 200 for 68 monitors), far over the 60-a-minute limit. Only about
   60 succeeded per cycle, always for the same monitors, so the response
   time, anomaly and MTTA series covered only about 40% of monitors.
-
 - `HyperpingMonitorActiveOutage` has `keep_firing_for: 90s`, so when the exporter drops its outage set after repeated ListOutages failures the alert keeps firing until `HyperpingOutageStateUnknown` takes over, instead of sending a false "resolved" and leaving a 1m gap. A real recovery now resolves 90s later. Needs Prometheus 2.42 or later.
 
 ## [1.9.0] - 2026-12-22
