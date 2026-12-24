@@ -149,21 +149,32 @@ const maxRateLimitPause = 16 * time.Minute
 
 // RateLimited pauses the budget after a rate-limit reply: for the server's
 // retry-after when the reply carries one, otherwise for a minute, doubled
-// for each such reply in a row (the hourly cap may be the one hit).
+// for each such reply in a row (the hourly cap may be the one hit). Replies
+// that arrive while the pause they caused is still running (one burst of
+// concurrent calls) count once.
 func (b *MCPBudget) RateLimited(err error) {
 	if b == nil {
 		return
 	}
 	d, ok := serverRetryAfter(err)
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
 	if ok {
 		b.rlStreak = 0
 	} else {
+		if now.Before(b.pausedUntil) {
+			// Another reply from the same burst (concurrent calls): the
+			// pause it caused is still running, so this is not a new
+			// event and does not escalate.
+			return
+		}
 		d = min(time.Minute<<min(b.rlStreak, 4), maxRateLimitPause)
 		b.rlStreak++
 	}
-	b.mu.Unlock()
-	b.Pause(d)
+	if until := now.Add(d); until.After(b.pausedUntil) {
+		b.pausedUntil = until
+	}
 }
 
 // Succeeded resets the rate-limit pause escalation.

@@ -165,3 +165,22 @@ func TestMCPBudget_RateLimitPauseEscalates(t *testing.T) {
 	b.RateLimited(errors.New(`MCP error -32000: rate limit exceeded {"retry_after_seconds": 17}`))
 	assert.Equal(t, 17*time.Second, pauseFor(), "server retry-after wins")
 }
+
+// Several rate-limit replies from one burst (10 anomaly workers) count as a
+// single event: the pause escalates only once the previous pause is over.
+func TestMCPBudget_ConcurrentRateLimitRepliesEscalateOnce(t *testing.T) {
+	b, clk := newFakeBudget(1000, 100000)
+	bare := errors.New(`MCP error -32000: Hyperping MCP rate limit exceeded for "tools/call"`)
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() { defer wg.Done(); b.RateLimited(bare) }()
+	}
+	wg.Wait()
+	assert.Equal(t, time.Minute, b.pausedUntil.Sub(clk.Now()), "one burst, one minute")
+
+	_ = clk.Sleep(context.Background(), time.Minute)
+	b.RateLimited(bare)
+	b.RateLimited(bare)
+	assert.Equal(t, 2*time.Minute, b.pausedUntil.Sub(clk.Now()), "next event after the pause doubles once")
+}
