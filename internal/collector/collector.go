@@ -1735,7 +1735,12 @@ func countOpenIncidents(incidents []hyperping.Incident) int {
 func sanitizeURL(raw string) string {
 	// Strip userinfo by string surgery first: url.Parse leaves it in place for
 	// schemeless inputs such as "user:pass@host/path" (parsed as scheme "user").
-	raw = legacyStripUserinfo(stripUserinfo(trimAtQueryOrFragment(raw)))
+	// Userinfo goes before the query/fragment trim: a '#' or '?' inside a
+	// password ("https://user:pa#ss@host/p") would otherwise cut the string
+	// inside the userinfo and leave "https://user:pa". The trade-off: an '@'
+	// in a query with no path before it ("https://host?x=u@y") is treated as
+	// userinfo and over-strips the label, which is safer than leaking.
+	raw = trimAtQueryOrFragment(legacyStripUserinfo(stripUserinfo(raw)))
 	u, err := url.Parse(raw)
 	if err != nil {
 		return capLabel(raw)

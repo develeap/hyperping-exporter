@@ -185,7 +185,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "expr": "count by (status_code) (label_replace(hyperping_monitor_active_outage_status_code > 0, \"status_code\", \"$1\", \"__name__\", \".+\") * hyperping_monitor_active_outage_status_code > 0)",
+          "expr": "count_values(\"status_code\", hyperping_monitor_active_outage_status_code > 0)",
           "legendFormat": "{{status_code}}",
           "instant": true
         }

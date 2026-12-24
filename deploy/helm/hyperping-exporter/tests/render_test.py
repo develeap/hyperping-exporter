@@ -609,7 +609,9 @@ def main() -> int:
     # egress gateway override via networkPolicy.egress.except: []).
     https_rules = [r for r in egress if any(p.get("port") == 443 for p in r.get("ports", []))]
     assert https_rules, "FAIL networkpolicy-default: TCP/443 egress rule missing"
-    expected_except = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+    # 169.254.0.0/16 (link-local) keeps cloud metadata endpoints such as
+    # 169.254.169.254 (instance credentials) out of reach.
+    expected_except = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]
     for r in https_rules:
         for to in r.get("to", []):
             ipb = to.get("ipBlock") or {}
@@ -1351,6 +1353,42 @@ def main() -> int:
     assert_eq(deployment_args(rendered),
               BASELINE_ARGS + ["--mcp-calls-per-minute=40", "--mcp-calls-per-hour=0"],
               "MB1: config.mcpCallsPerMinute/PerHour render their flags, 0 included")
+
+    # KM1 — the projected API key files (and projects.yaml) are not world
+    # readable: mode 0440, readable by the pod's fsGroup (65532) only.
+    rendered = helm_template("projects-multi.values.yaml")
+    vols = find_deployment(rendered)["spec"]["template"]["spec"]["volumes"]
+    proj = [v for v in vols if v["name"] == "projects-file"][0]
+    assert_eq(proj["projected"].get("defaultMode"), 0o440, "KM1: projected key files mode 0440")
+    print("PASS KM1: projected key files are mode 0440")
+
+    # MB3 — an MCP budget value that is not a non-negative integer must fail
+    # the render. Sprig's int turns "fifty" into 0, and the binary reads 0 as
+    # "no limit", so a typo used to silently remove the limit.
+    assert_fail("mcp-call-budget-string-fails", "mcp-call-budget-string-fails.values.yaml",
+                "config.mcpCallsPerMinute must be a non-negative integer")
+    assert_fail("mcp-call-budget-negative-fails", "mcp-call-budget-negative-fails.values.yaml",
+                "config.mcpCallsPerHour must be a non-negative integer")
+    assert_fail("mcp-call-budget-fraction-fails", "mcp-call-budget-fraction-fails.values.yaml",
+                "config.mcpCallsPerHour must be a non-negative integer")
+    assert_fail("projects-mcp-call-budget-invalid-fails", "projects-mcp-call-budget-invalid-fails.values.yaml",
+                "config.projects[0].mcpCallsPerHour must be a non-negative integer")
+    # A numeric string (--set-string config.mcpCallsPerMinute=40) is fine.
+    rendered = helm_template("mcp-call-budget-numeric-string.values.yaml")
+    assert_eq(deployment_args(rendered),
+              BASELINE_ARGS + ["--mcp-calls-per-minute=40", "--mcp-calls-per-hour=450"],
+              "MB3: numeric strings render as integers")
+    print("PASS MB3: invalid MCP budget values fail the render")
+
+    # ID1 — image.digest pins the image: rendered as repository:tag@digest
+    # (the tag stays for readability; the runtime pulls by digest).
+    rendered = helm_template("image-digest.values.yaml")
+    assert_eq(deployment_image(rendered),
+              EXPECTED_IMAGE_DEFAULT + "@sha256:2fa3489c5f998dbf251be3c7c4b1bd39912ca44a01d07e1acca5ee40539338f3",
+              "ID1: image.digest appended to repository:tag")
+    assert_fail("image-digest-invalid-fails", "image-digest-invalid-fails.values.yaml",
+                "image.digest must look like sha256:<64 hex>")
+    print("PASS ID1: image.digest pins the image")
 
     print("\nALL RENDER TESTS PASSED")
     return 0

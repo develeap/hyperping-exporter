@@ -1,0 +1,5 @@
+config:
+  projects:
+    - id: core
+      apiKey: k1
+      mcpCallsPerHour: "450x"

@@ -159,7 +159,7 @@ All flags can also be set via environment variables.
 |---------|---------------|
 | **Freshness vs API load** | Default 60s TTL makes 5 REST parallel API calls + per-monitor MCP calls. MCP calls are paced by the [MCP call budget](#mcp-call-budget). |
 | **Worker Pool** | MCP metrics use a worker pool of 10 concurrent requests, paced by the MCP call budget. |
-| **Cardinality** | Each monitor contributes ~13 time series. 100 monitors ≈ 1300 series — negligible for any Prometheus setup. |
+| **Cardinality** | Each monitor contributes about 12 series, plus one per region (`up_by_region`) and 6 per report period (`sla_ratio`, `outages`, `downtime_seconds`, `longest_outage_seconds`, `mttr_seconds`, `mtta_seconds`). With 3 regions that is about 33 series at the default 3 periods and about 45 at 5 periods; 100 monitors ≈ 3,300–4,500 series. Some series exist only when they apply (SSL days for HTTPS, outage status code during an outage). |
 | **Scrape interval** | Set Prometheus scrape interval ≥ cache-ttl. Scraping faster than the cache refreshes returns identical data. |
 
 ### MCP call budget
@@ -404,7 +404,7 @@ See the CHANGELOG entry for v1.8.0 for the rollout notes.
 | `hyperping_monitor_up` | Gauge | 1 if the monitor is up, 0 if down. | `uuid`, `name`, `tenant`, `tier` |
 | `hyperping_monitor_paused` | Gauge | 1 if paused, 0 if active. | `uuid`, `name`, `tenant`, `tier` |
 | `hyperping_monitor_check_interval_seconds` | Gauge | Frequency of checks. | `uuid`, `name`, `tenant`, `tier` |
-| `hyperping_monitor_info` | Gauge | Metadata about the monitor. | `uuid`, `name`, `tenant`, `tier`, `url`, `protocol`, `method` |
+| `hyperping_monitor_info` | Gauge | Metadata about the monitor. | `uuid`, `name`, `protocol`, `url`, `project_uuid`, `http_method` |
 | `hyperping_monitor_ssl_expiration_days` | Gauge | Days until SSL cert expires. | `uuid`, `name`, `tenant`, `tier` |
 | `hyperping_monitor_outage_active` | Gauge | 1 if currently in outage. | `uuid`, `name`, `tenant`, `tier` |
 | `hyperping_monitor_active_outage_status_code` | Gauge | HTTP status code of active outage. | `uuid`, `name`, `tenant`, `tier` |
@@ -412,15 +412,15 @@ See the CHANGELOG entry for v1.8.0 for the rollout notes.
 | `hyperping_monitor_in_maintenance` | Gauge | 1 if in a maintenance window. | `uuid`, `name`, `tenant`, `tier` |
 | `hyperping_monitor_up_by_region` | Gauge | 1 if up in region, 0 if down. | `uuid`, `name`, `tenant`, `tier`, `region` |
 | `hyperping_monitor_response_time_seconds` | Gauge | Average response time via MCP. | `uuid`, `name`, `tenant`, `tier` |
-| `hyperping_monitor_mtta_seconds` | Gauge | Mean Time To Acknowledge via MCP. | `uuid`, `name`, `tenant`, `tier` |
+| `hyperping_monitor_mtta_seconds` | Gauge | Mean Time To Acknowledge via MCP. | `uuid`, `name`, `tenant`, `tier`, `period` |
 | `hyperping_monitor_anomaly_count` | Gauge | Detected anomalies count via MCP. | `uuid`, `name`, `tenant`, `tier` |
 | `hyperping_monitor_anomaly_score` | Gauge | Highest anomaly score via MCP. | `uuid`, `name`, `tenant`, `tier` |
-| `hyperping_alerts` | Gauge | Recent alert snapshot count via MCP. | `uuid`, `name` |
+| `hyperping_alerts` | Gauge | Recent alert snapshot count via MCP. | |
 | `hyperping_monitor_sla_ratio` | Gauge | Monitor SLA (0–1). | `uuid`, `name`, `tenant`, `tier`, `period` |
 | `hyperping_monitor_outages` | Gauge | Count of outages in period. | `uuid`, `name`, `tenant`, `tier`, `period` |
-| `hyperping_monitor_downtime` | Gauge | Total downtime seconds in period. | `uuid`, `name`, `tenant`, `tier`, `period` |
-| `hyperping_monitor_longest_outage` | Gauge | Longest outage seconds in period. | `uuid`, `name`, `tenant`, `tier`, `period` |
-| `hyperping_monitor_mttr` | Gauge | Mean Time To Resolve in period. | `uuid`, `name`, `tenant`, `tier`, `period` |
+| `hyperping_monitor_downtime_seconds` | Gauge | Total downtime seconds in period. | `uuid`, `name`, `tenant`, `tier`, `period` |
+| `hyperping_monitor_longest_outage_seconds` | Gauge | Longest outage seconds in period. | `uuid`, `name`, `tenant`, `tier`, `period` |
+| `hyperping_monitor_mttr_seconds` | Gauge | Mean Time To Resolve in period. | `uuid`, `name`, `tenant`, `tier`, `period` |
 
 ### MTTA precondition (why the metric may be absent)
 
@@ -476,11 +476,19 @@ that treated MTTA series as always-present should switch to
 | `hyperping_tenant_health_score` | Gauge | Composite health score (0–100). Requires the `30d` period. | |
 | `hyperping_incidents_open` | Gauge | Count of open incidents. | |
 | `hyperping_maintenance_windows_active` | Gauge | Active maintenance windows. | |
-| `hyperping_incident_active` | Gauge | 1 per active incident. | `tenant`, `tier`, `severity` |
-| `hyperping_maintenance_active` | Gauge | 1 per active maintenance window. | `tenant`, `tier`, `severity` |
 | `hyperping_monitors` | Gauge | Visible monitors (post `--exclude-name-pattern`). | |
 | `hyperping_excluded_monitors` | Gauge | Monitors filtered out by `--exclude-name-pattern` (0 when no pattern set). | |
 | `hyperping_healthchecks` | Gauge | Total healthchecks discovered. | |
+| `hyperping_build_info` | Gauge | 1, labelled with build metadata. | `version`, `revision`, `goversion` |
+| `hyperping_project_ready` | Gauge | 1 once the project's first refresh succeeded, else 0. Pod `/readyz` is the OR over all projects. | `project` |
+| `hyperping_exporter_tier_disabled` | Gauge | 1 for each (project, tier) the projects file disables; absent when enabled. | `project`, `tier` |
+| `hyperping_client_api_call_duration_seconds` | Histogram | Hyperping REST call latency. | `method`, `path`, `status_code` |
+| `hyperping_client_retry_total` | Counter | REST retries by the SDK. | `method`, `path`, `attempt` |
+| `hyperping_client_circuit_breaker_state` | Gauge | 1 for the SDK circuit breaker's current state. | `state` |
+| `hyperping_mcp_initialize_total` | Counter | MCP `initialize` handshakes (1 in steady state). | |
+| `hyperping_mcp_session_lost_total` | Counter | MCP calls that failed after the SDK's session recovery. | |
+| `hyperping_mcp_call_rate_limited_total` | Counter | MCP calls the server rejected with a rate-limit error. | `method` |
+| `hyperping_mcp_partial_refresh_total` | Counter | Refreshes where an MCP call failed and cached values were kept (MCP errors only; budget skips are not counted). | |
 | `hyperping_scrape_success` | Gauge | 1 if last API scrape succeeded. Also 0 when outage or maintenance state is unknown after repeated ListOutages or ListMaintenance failures (tiered mode: more than 5 consecutive hot ticks), while monitors still publish. Until then the previous outage set and maintenance windows are kept. | |
 | `hyperping_scrape_duration_seconds` | Gauge | Duration of last scrape. | |
 | `hyperping_data_age_seconds` | Gauge | Seconds since last successful refresh of the tier; for a tier that has never succeeded, seconds since exporter start. | `tier`, `period` |
@@ -560,8 +568,9 @@ Pre-configured rules in `deploy/prometheus/alerts.yml`:
 | `HyperpingHealthcheckDown` | warning | Healthcheck missed for > 5 min |
 | `HyperpingTenantHealthDegraded` | warning | Health score < 80 |
 | `HyperpingTenantHealthCritical` | critical | Health score < 60 |
-| `HyperpingMonitorAnomalyHigh` | warning | MCP anomaly score > 0.8 for > 15 min (requires `--mcp-url`) |
-| `HyperpingMonitorMTTAHigh` | warning | MCP MTTA > 10 min for 1 hr (requires `--mcp-url`) |
+| `HyperpingMonitorAnomalyHigh` | warning | MCP anomaly score > 0.8 for > 15 min (MCP data; MCP is always on) |
+| `HyperpingMonitorMTTAHigh` | warning | 24h MCP MTTA > 10 min for 1 hr (MCP data; MCP is always on) |
+| `HyperpingExporterDown` | critical | Prometheus cannot scrape the exporter for > 5 min (`up == 0`; adjust the job matcher to your scrape job) |
 | `HyperpingExporterScrapeFailure` | warning | API unreachable for > 5 min |
 | `HyperpingOutageStateUnknown` | critical | `hyperping_scrape_success == 0` for > 1 min. Outage state is unknown after repeated ListOutages failures and `hyperping_monitor_outage_active` has been reset, so resolved outage alerts do not mean recovery. Not covered by the documented inhibit rule. `HyperpingMonitorActiveOutage` keeps firing for 90s after the reset (`keep_firing_for`), so there is no gap before this alert fires |
 | `HyperpingDataStale` | warning | Any tier's data age > 2× that tier's `hyperping_tier_ttl_seconds` (so it follows `--hot-ttl` / `--warm-ttl` / `--cold-ttl` and per-project overrides). A tier that has never refreshed ages from exporter start, so it is covered too |

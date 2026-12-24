@@ -572,3 +572,286 @@ tests:
                 ListOutages failures the exporter has reset hyperping_monitor_outage_active
                 to 0, so resolved outage alerts do NOT mean recovery. Check the Hyperping
                 outages endpoint and the exporter logs ("hot tier list outages keeps failing").
+
+  # --- Coverage for every shipped alert ---------------------------------------
+
+  - name: exporter target down fires after 5m
+    interval: 1m
+    input_series:
+      - series: 'up{job="hyperping-exporter",instance="hyperping-exporter:9312"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: HyperpingExporterDown
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingExporterDown
+              severity: critical
+              job: hyperping-exporter
+              instance: "hyperping-exporter:9312"
+            exp_annotations:
+              summary: "Hyperping exporter hyperping-exporter:9312 is down"
+              description: "Prometheus has not been able to scrape the hyperping-exporter target hyperping-exporter:9312 (job hyperping-exporter) for 5 minutes. No Hyperping metric or alert is current."
+
+  - name: exporter target up does not fire, other jobs are ignored
+    interval: 1m
+    input_series:
+      - series: 'up{job="hyperping-exporter",instance="a:9312"}'
+        values: '1x10'
+      - series: 'up{job="node",instance="b:9100"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: HyperpingExporterDown
+        exp_alerts: []
+
+  - name: multiple active outages above 10% fires
+    interval: 1m
+    input_series:
+      - series: 'hyperping_tenant_active_outages{project="default"}'
+        values: '3x10'
+      - series: 'hyperping_monitors{project="default"}'
+        values: '10x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: HyperpingMultipleActiveOutages
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingMultipleActiveOutages
+              severity: critical
+              project: default
+            exp_annotations:
+              summary: "30% of monitors have concurrent active outages"
+              description: "30% of monitors are currently experiencing active outages. This may indicate a shared infrastructure issue. Check OPS-38 dashboard."
+
+  - name: multiple active outages at 10% or less does not fire
+    interval: 1m
+    input_series:
+      - series: 'hyperping_tenant_active_outages{project="default"}'
+        values: '1x10'
+      - series: 'hyperping_monitors{project="default"}'
+        values: '10x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: HyperpingMultipleActiveOutages
+        exp_alerts: []
+
+  - name: open incidents fires after 30m
+    interval: 5m
+    input_series:
+      - series: 'hyperping_incidents_open{project="default"}'
+        values: '2x12'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: HyperpingOpenIncidents
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingOpenIncidents
+              severity: warning
+              project: default
+            exp_annotations:
+              summary: "2 open Hyperping incident(s)"
+              description: "There are 2 unresolved incidents on the Hyperping account. Visit the Hyperping dashboard to triage."
+
+  - name: MTTA high fires on the 24h period only
+    interval: 5m
+    input_series:
+      - series: 'hyperping_monitor_mtta_seconds{uuid="m1",name="api",tenant="t",tier="core",period="24h"}'
+        values: '900x24'
+      - series: 'hyperping_monitor_mtta_seconds{uuid="m1",name="api",tenant="t",tier="core",period="30d"}'
+        values: '900x24'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: HyperpingMonitorMTTAHigh
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingMonitorMTTAHigh
+              severity: warning
+              uuid: m1
+              name: api
+              tenant: t
+              tier: core
+              period: 24h
+            exp_annotations:
+              summary: "High MTTA on api"
+              description: "Monitor api (m1) 24h mean time-to-acknowledge is 15m 0s (threshold: 10m). On-call response may need attention."
+
+  - name: SSL expiry warning and critical
+    interval: 1m
+    input_series:
+      - series: 'hyperping_monitor_ssl_expiration_days{uuid="m1",name="web",tenant="t",tier="core"}'
+        values: '2x200'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: HyperpingSSLExpiryWarning
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingSSLExpiryWarning
+              severity: warning
+              uuid: m1
+              name: web
+              tenant: t
+              tier: core
+            exp_annotations:
+              summary: "SSL certificate for web expires in 2 days"
+              description: "The SSL certificate for monitor web (m1) expires in 2 days. Renew before it hits 7 days."
+      - eval_time: 3h
+        alertname: HyperpingSSLExpiryCritical
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingSSLExpiryCritical
+              severity: critical
+              uuid: m1
+              name: web
+              tenant: t
+              tier: core
+            exp_annotations:
+              summary: "SSL certificate for web expires in 2 days — URGENT"
+              description: "The SSL certificate for monitor web expires in under 3 days. Immediate renewal required."
+
+  - name: SSL with 30 days left fires nothing
+    interval: 1m
+    input_series:
+      - series: 'hyperping_monitor_ssl_expiration_days{uuid="m1",name="web",tenant="t",tier="core"}'
+        values: '30x200'
+    alert_rule_test:
+      - eval_time: 3h
+        alertname: HyperpingSSLExpiryWarning
+        exp_alerts: []
+
+  - name: SLA breaches per period
+    interval: 5m
+    input_series:
+      - series: 'hyperping_monitor_sla_ratio{uuid="m1",name="api",tenant="t",tier="core",period="24h"}'
+        values: '0.98x30'
+      - series: 'hyperping_monitor_sla_ratio{uuid="m1",name="api",tenant="t",tier="core",period="7d"}'
+        values: '0.99x30'
+      - series: 'hyperping_monitor_sla_ratio{uuid="m1",name="api",tenant="t",tier="core",period="30d"}'
+        values: '0.5x30'
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: HyperpingMonitorSLABreach24h
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingMonitorSLABreach24h
+              severity: warning
+              uuid: m1
+              name: api
+              tenant: t
+              tier: core
+              period: 24h
+            exp_annotations:
+              summary: "api SLA below 99% over last 24h (98%)"
+              description: "Monitor api 24-hour SLA is 98%, below the 99% threshold."
+      - eval_time: 2h
+        alertname: HyperpingMonitorSLABreach7d
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingMonitorSLABreach7d
+              severity: warning
+              uuid: m1
+              name: api
+              tenant: t
+              tier: core
+              period: 7d
+            exp_annotations:
+              summary: "api 7-day SLA below 99.5% (99%)"
+              description: "Monitor api 7-day SLA is 99%, below the 99.5% target."
+
+  - name: tenant SLA degraded
+    interval: 5m
+    input_series:
+      - series: 'hyperping_tenant_avg_sla_ratio{project="default",period="24h"}'
+        values: '0.9x10'
+      - series: 'hyperping_tenant_avg_sla_ratio{project="default",period="30d"}'
+        values: '0.5x10'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: HyperpingTenantSLADegraded
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingTenantSLADegraded
+              severity: critical
+              project: default
+              period: 24h
+            exp_annotations:
+              summary: "Fleet-wide 24h average SLA below 95% (90%)"
+              description: "The average SLA across all monitors has dropped below 95% over the last 24 hours. This may indicate a widespread infrastructure issue."
+
+  - name: healthcheck down fires, paused healthcheck does not
+    interval: 1m
+    input_series:
+      - series: 'hyperping_healthcheck_up{uuid="h1",name="cron"}'
+        values: '0x10'
+      - series: 'hyperping_healthcheck_paused{uuid="h1",name="cron"}'
+        values: '0x10'
+      - series: 'hyperping_healthcheck_up{uuid="h2",name="old"}'
+        values: '0x10'
+      - series: 'hyperping_healthcheck_paused{uuid="h2",name="old"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: HyperpingHealthcheckDown
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingHealthcheckDown
+              severity: warning
+              uuid: h1
+              name: cron
+            exp_annotations:
+              summary: "Healthcheck cron has not pinged"
+              description: "Healthcheck cron (h1) has not pinged within its expected period for more than 5 minutes. Check if the associated cron job is running."
+
+  - name: tenant health degraded and critical
+    interval: 2m
+    input_series:
+      - series: 'hyperping_tenant_health_score{project="default"}'
+        values: '50x15'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: HyperpingTenantHealthDegraded
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingTenantHealthDegraded
+              severity: warning
+              project: default
+            exp_annotations:
+              summary: "Tenant health score degraded: 50/100"
+              description: "The composite tenant health score has dropped to 50. Check the Fleet Overview dashboard for details."
+      - eval_time: 20m
+        alertname: HyperpingTenantHealthCritical
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingTenantHealthCritical
+              severity: critical
+              project: default
+            exp_annotations:
+              summary: "Tenant health score critical: 50/100"
+              description: "The composite tenant health score has dropped to 50, indicating severe service degradation."
+
+  - name: tenant health 90 fires nothing
+    interval: 2m
+    input_series:
+      - series: 'hyperping_tenant_health_score{project="default"}'
+        values: '90x15'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: HyperpingTenantHealthDegraded
+        exp_alerts: []
+
+  - name: exporter scrape failure fires after 5m
+    interval: 1m
+    input_series:
+      - series: 'hyperping_scrape_success{project="default"}'
+        values: '0x10'
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: HyperpingExporterScrapeFailure
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingExporterScrapeFailure
+              severity: warning
+              project: default
+            exp_annotations:
+              summary: "Hyperping exporter cannot reach the API"
+              description: "The hyperping-exporter has failed to scrape the Hyperping API for 5+ minutes. Metrics are stale. Check API key validity and network connectivity."

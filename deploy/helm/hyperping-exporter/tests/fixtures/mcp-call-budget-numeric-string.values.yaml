@@ -1,0 +1,4 @@
+config:
+  apiKey: "test-key"
+  mcpCallsPerMinute: "40"
+  mcpCallsPerHour: "450"

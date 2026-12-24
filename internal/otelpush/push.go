@@ -9,6 +9,7 @@ package otelpush
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -147,7 +148,13 @@ func newHTTPExporter(ctx context.Context, cfg Config) (sdkmetric.Exporter, error
 		// verbatim, so append it here.
 		u, err := url.Parse(cfg.Endpoint)
 		if err != nil {
-			return nil, fmt.Errorf("invalid OTLP endpoint %q: %w", cfg.Endpoint, err)
+			// Not %w: url.Error's text repeats the whole input, userinfo
+			// included.
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				err = ue.Err
+			}
+			return nil, fmt.Errorf("invalid OTLP endpoint %q: %v", RedactEndpoint(cfg.Endpoint), err)
 		}
 		u.Path = strings.TrimRight(u.Path, "/") + "/v1/metrics"
 		opts = append(opts, otlpmetrichttp.WithEndpointURL(u.String()))
@@ -161,4 +168,19 @@ func newHTTPExporter(ctx context.Context, cfg Config) (sdkmetric.Exporter, error
 		opts = append(opts, otlpmetrichttp.WithHeaders(cfg.Headers))
 	}
 	return otlpmetrichttp.New(ctx, opts...)
+}
+
+// RedactEndpoint returns an OTLP endpoint safe for logs and errors: any
+// "user[:password]@" before the host is removed, for URL ("scheme://...")
+// and host:port forms, even when the rest does not parse.
+func RedactEndpoint(endpoint string) string {
+	prefix, rest := "", endpoint
+	if i := strings.Index(endpoint, "://"); i != -1 {
+		prefix, rest = endpoint[:i+3], endpoint[i+3:]
+	}
+	authority, _, _ := strings.Cut(rest, "/")
+	if at := strings.LastIndex(authority, "@"); at != -1 {
+		rest = rest[at+1:]
+	}
+	return prefix + rest
 }

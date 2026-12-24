@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- `HyperpingExporterDown` alert: fires when Prometheus cannot scrape the
+  exporter for 5 minutes (`up{job=~".*hyperping-exporter.*"} == 0`), when
+  every other Hyperping alert goes silent. All 21 shipped alerts now have
+  promtool tests.
+- Chart: optional `image.digest` (`sha256:<64 hex>`). The image renders as
+  `repository:tag@digest` and the runtime pulls by digest.
 - **The exporter reads each project's REST quota from Hyperping.** Every
   response's `ratelimit` header (the production form
   `limit=800, remaining=537, reset=790` and the documented form
@@ -72,12 +78,38 @@ All notable changes to this project will be documented in this file.
   window's values, like a skipped one, instead of dropping every monitor's
   `hyperping_monitor_mtta_seconds{period=...}` until the next success.
 - OTLP push no longer keeps sending MTTA for monitors that were deleted.
+- Chart: an MCP budget value that is not a non-negative integer
+  (`--set-string config.mcpCallsPerMinute=fifty`, a negative or a fraction,
+  globally or per project) fails the render. Sprig's `int` turned it into
+  0, which the binary reads as "no limit".
+- `HyperpingMonitorMTTAHigh` only looks at `period="24h"`, so one slow week
+  no longer pages once per configured period and keeps firing for weeks.
+- "Active Outage Status Codes" dashboard panel: uses `count_values`; the
+  old `label_replace` had no capture group and never produced a code.
+- The sample inhibit rules are scoped by `project`, so one project's scrape
+  failure doesn't silence other projects' alerts.
+- `deploy/docker-compose.yml`: removed a healthcheck that could never pass
+  (wget in a distroless image).
+- Docs: README metric tables match what the exporter registers (removed
+  `hyperping_incident_active` and `hyperping_maintenance_active`, which
+  nothing emits; fixed names and labels; added the client and MCP
+  internals); MCP is always on (no "requires --mcp-url"); corrected the
+  series-per-monitor figure, the old 300 req/min assumption and stale
+  version numbers.
 
 ### Security
 
 - The API and MCP clients no longer follow redirects. The SDK sets the API
   key on every request without pinning the host, so a cross-host redirect
   would have carried the key to the other host.
+- Monitor `url` label: a `#` or `?` inside a password
+  (`https://user:pa#ss@host/p`) no longer leaks `https://user:pa`; userinfo
+  is stripped before the query and fragment are cut.
+- OTLP endpoint errors and the startup log no longer echo userinfo.
+- Chart: the default NetworkPolicy egress also excludes `169.254.0.0/16`
+  (cloud metadata endpoints).
+- Chart: the projected API key files and `projects.yaml` are mode 0440
+  (owner and the pod's fsGroup), not world-readable.
 
 ## [1.10.0] - 2026-12-24
 

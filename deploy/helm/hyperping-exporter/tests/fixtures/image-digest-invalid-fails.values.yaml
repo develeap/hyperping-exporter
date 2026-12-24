@@ -1,0 +1,4 @@
+config:
+  apiKey: "test-key"
+image:
+  digest: "latest"

@@ -1,0 +1,4 @@
+config:
+  apiKey: "test-key"
+image:
+  digest: "sha256:2fa3489c5f998dbf251be3c7c4b1bd39912ca44a01d07e1acca5ee40539338f3"
