@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- `HyperpingMonitorActiveOutage` has `keep_firing_for: 90s`, so when the exporter drops its outage set after repeated ListOutages failures the alert keeps firing until `HyperpingOutageStateUnknown` takes over, instead of sending a false "resolved" and leaving a 1m gap. A real recovery now resolves 90s later. Needs Prometheus 2.42 or later.
+
 ## [1.9.0] - 2026-12-22
 
 ### Added

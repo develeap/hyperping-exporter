@@ -512,7 +512,7 @@ Pre-configured rules in `deploy/prometheus/alerts.yml`:
 | Alert | Severity | Condition |
 |-------|----------|-----------|
 | `HyperpingMonitorDown` | critical | Monitor down for > 2 min (suppressed during active maintenance) |
-| `HyperpingMonitorActiveOutage` | critical | Active outage for > 1 min (suppressed during active maintenance) |
+| `HyperpingMonitorActiveOutage` | critical | Active outage for > 1 min (suppressed during active maintenance); keeps firing 90s after it clears |
 | `HyperpingMultipleActiveOutages` | critical | > 10% of monitors with concurrent active outages |
 | `HyperpingCoreMonitorDown` | critical | Core-tier monitor down for > 1 min (suppressed during active maintenance) |
 | `HyperpingNoMonitors` | warning | Scrape succeeds but API returns zero monitors for > 10 min |
@@ -529,7 +529,7 @@ Pre-configured rules in `deploy/prometheus/alerts.yml`:
 | `HyperpingMonitorAnomalyHigh` | warning | MCP anomaly score > 0.8 for > 15 min (requires `--mcp-url`) |
 | `HyperpingMonitorMTTAHigh` | warning | MCP MTTA > 10 min for 1 hr (requires `--mcp-url`) |
 | `HyperpingExporterScrapeFailure` | warning | API unreachable for > 5 min |
-| `HyperpingOutageStateUnknown` | critical | `hyperping_scrape_success == 0` for > 1 min. Outage state is unknown after repeated ListOutages failures and `hyperping_monitor_outage_active` has been reset, so resolved outage alerts do not mean recovery. Not covered by the documented inhibit rule; a gap of up to 1 min remains before it fires |
+| `HyperpingOutageStateUnknown` | critical | `hyperping_scrape_success == 0` for > 1 min. Outage state is unknown after repeated ListOutages failures and `hyperping_monitor_outage_active` has been reset, so resolved outage alerts do not mean recovery. Not covered by the documented inhibit rule. `HyperpingMonitorActiveOutage` keeps firing for 90s after the reset (`keep_firing_for`), so there is no gap before this alert fires |
 | `HyperpingDataStale` | warning | Any tier's data age > 2× that tier's `hyperping_tier_ttl_seconds` (so it follows `--hot-ttl` / `--warm-ttl` / `--cold-ttl` and per-project overrides). A tier that has never refreshed ages from exporter start, so it is covered too |
 
 ---
