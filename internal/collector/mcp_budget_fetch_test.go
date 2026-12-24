@@ -249,7 +249,7 @@ func TestLegacyMCP_BudgetShareAndRotation(t *testing.T) {
 func TestLegacyMCP_RateLimitIsNotRetriedWithBudget(t *testing.T) {
 	var calls int
 	var mu sync.Mutex
-	call := func(_ context.Context, tool string, _ map[string]any) (any, error) {
+	call := func(_ context.Context, _ string, _ map[string]any) (any, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls++
