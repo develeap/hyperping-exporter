@@ -98,6 +98,12 @@ spec:
             {{- if .Values.config.mcpUrl }}
             - {{ include "hyperping-exporter.arg" (list "--mcp-url" .Values.config.mcpUrl) }}
             {{- end }}
+            {{- if not (kindIs "invalid" .Values.config.mcpCallsPerMinute) }}
+            - {{ include "hyperping-exporter.arg" (list "--mcp-calls-per-minute" (int .Values.config.mcpCallsPerMinute)) }}
+            {{- end }}
+            {{- if not (kindIs "invalid" .Values.config.mcpCallsPerHour) }}
+            - {{ include "hyperping-exporter.arg" (list "--mcp-calls-per-hour" (int .Values.config.mcpCallsPerHour)) }}
+            {{- end }}
             {{- if (.Values.otlp | default dict).endpoint }}
             - {{ include "hyperping-exporter.arg" (list "--otlp-endpoint" .Values.otlp.endpoint) }}
             - {{ include "hyperping-exporter.arg" (list "--otlp-protocol" .Values.otlp.protocol) }}

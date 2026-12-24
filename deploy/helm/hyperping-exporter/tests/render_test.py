@@ -1332,6 +1332,13 @@ def main() -> int:
         "config.periods",
     )
 
+    # MB1 — the MCP call budget renders both flags; 0 is kept (it disables
+    # a limit), so a falsy value must not be dropped.
+    rendered = helm_template("mcp-call-budget.values.yaml")
+    assert_eq(deployment_args(rendered),
+              BASELINE_ARGS + ["--mcp-calls-per-minute=40", "--mcp-calls-per-hour=0"],
+              "MB1: config.mcpCallsPerMinute/PerHour render their flags, 0 included")
+
     print("\nALL RENDER TESTS PASSED")
     return 0
 

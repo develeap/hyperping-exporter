@@ -79,7 +79,7 @@ helm install hyperping-exporter develeap/hyperping-exporter \
 | `otlp.interval` | `"60s"` | Push interval (quoted Go duration). Env: none (use `otlp.interval`). |
 | `otlp.insecure` | `false` | Disable TLS (dev/localhost only). Env: `OTEL_EXPORTER_OTLP_INSECURE`. |
 
-**Push-only exports** — with `config.disableMetricsEndpoint=true` (`--disable-metrics-endpoint`) the OTLP stream carries the monitor, SLA, report and tenant metrics plus `hyperping_client_api_call_duration_seconds`, `hyperping_client_retry_total`, `hyperping_client_circuit_breaker_state`, `hyperping_mcp_initialize_total`, `hyperping_mcp_session_lost_total`, `hyperping_mcp_call_rate_limited_total`, `hyperping_mcp_partial_refresh_total`, `hyperping_build_info`, `hyperping_project_ready` and `hyperping_exporter_tier_disabled`, with the same names and labels as `/metrics`. Counters are cumulative sums and the client histogram keeps its buckets. `process_*` and `go_*` are intentionally not exported. A receiver that translates Prometheus names may add unit or `_total` suffixes. These internal series are exported only in push-only mode; with `/metrics` enabled they stay on `/metrics`.
+**Push-only exports** — with `config.disableMetricsEndpoint=true` (`--disable-metrics-endpoint`) the OTLP stream carries the monitor, SLA, report and tenant metrics plus `hyperping_client_api_call_duration_seconds`, `hyperping_client_retry_total`, `hyperping_client_circuit_breaker_state`, `hyperping_mcp_initialize_total`, `hyperping_mcp_session_lost_total`, `hyperping_mcp_call_rate_limited_total`, `hyperping_mcp_partial_refresh_total`, `hyperping_mcp_monitors_not_refreshed`, `hyperping_mcp_calls_deferred_total`, `hyperping_build_info`, `hyperping_project_ready` and `hyperping_exporter_tier_disabled`, with the same names and labels as `/metrics`. Counters are cumulative sums and the client histogram keeps its buckets. `process_*` and `go_*` are intentionally not exported. A receiver that translates Prometheus names may add unit or `_total` suffixes. These internal series are exported only in push-only mode; with `/metrics` enabled they stay on `/metrics`.
 
 Keep bearer tokens out of the Pod spec by storing them in a Secret:
 
@@ -143,6 +143,8 @@ All flags can also be set via environment variables.
 | `--namespace` | `HYPERPING_EXPORTER_NAMESPACE` | `hyperping` | Metric name prefix. Must match `[a-zA-Z_][a-zA-Z0-9_]{0,63}`. |
 | `--mcp-url` | `(flag only)` | `(official)` | Custom Hyperping MCP server URL. |
 | `--exclude-name-pattern` | `(flag only)` | *(none)* | RE2 regex; monitors whose name matches are dropped from all per-monitor metrics and tenant aggregates. Typical use: `'\[DRILL|\[TEST'` to keep synthetic monitors out of fleet health. |
+| `--mcp-calls-per-minute` | `HYPERPING_MCP_CALLS_PER_MINUTE` | `50` | Most MCP tool calls per project in any minute (Hyperping allows 60). `0` disables the limit. Helm: `config.mcpCallsPerMinute`. |
+| `--mcp-calls-per-hour` | `HYPERPING_MCP_CALLS_PER_HOUR` | `500` | Most MCP tool calls per project in any hour (Hyperping allows 600). Decides how many per-monitor MCP values each refresh can update; see [MCP call budget](#mcp-call-budget). `0` disables the limit. Helm: `config.mcpCallsPerHour`. |
 | `--periods` | `HYPERPING_PERIODS` | `24h,7d,30d` | Single-key mode only. Comma-separated SLA report windows (`24h`, `7d`, `30d`, `90d`, `365d`). `hyperping_tenant_health_score` requires `30d`; narrowing the list drops the series that depend on the removed windows. Rejected together with `--projects-file` (set `periods` per project there). Helm: `config.periods`. |
 | `--projects-file` | `HYPERPING_PROJECTS_FILE` | *(none)* | Path to a YAML list of `{id, apiKey\|apiKeyFile, mcpUrl?, excludeNamePattern?}` entries. Mutually exclusive with `--api-key` / `--api-key-file` / `HYPERPING_API_KEY`. Enables multi-project mode: every metric series carries a `project` constLabel set to the entry's `id`. See the [Multi-project deployments](#multi-project-deployments) section. |
 | `--web.config.file` | `(flag only)` | *(none)* | Path to web config file for TLS / basic auth. See [exporter-toolkit web-configuration](https://github.com/prometheus/exporter-toolkit/blob/master/docs/web-configuration.md). |
@@ -155,10 +157,20 @@ All flags can also be set via environment variables.
 ### Performance Tuning
 | Concern | Recommendation |
 |---------|---------------|
-| **Freshness vs API load** | Default 60s TTL makes 5 REST parallel API calls + per-monitor MCP calls. For >100 monitors, keep TTL above 60s to avoid rate limits. |
-| **Worker Pool** | MCP metrics use a worker pool of 10 concurrent requests to minimize latency while protecting the API. |
+| **Freshness vs API load** | Default 60s TTL makes 5 REST parallel API calls + per-monitor MCP calls. MCP calls are paced by the [MCP call budget](#mcp-call-budget). |
+| **Worker Pool** | MCP metrics use a worker pool of 10 concurrent requests, paced by the MCP call budget. |
 | **Cardinality** | Each monitor contributes ~13 time series. 100 monitors ≈ 1300 series — negligible for any Prometheus setup. |
 | **Scrape interval** | Set Prometheus scrape interval ≥ cache-ttl. Scraping faster than the cache refreshes returns identical data. |
+
+### MCP call budget
+
+Hyperping allows **60 MCP tool calls a minute and 600 an hour per project**, and MCP calls also count toward the REST quota. The exporter paces every MCP call of a project (legacy refresh, warm and cold tiers together) to `--mcp-calls-per-minute` (default 50) and `--mcp-calls-per-hour` (default 500). The defaults leave room for other MCP clients using the same project.
+
+- Tiered mode fetches response time and MTTA with one list call per 50 monitors. Anomalies have no list form, so they cost one call per monitor.
+- Each refresh spends at most its share of the hourly budget (90% of it, spread over the refresh interval). It refreshes as many monitors' anomalies as that share allows, starting where the previous refresh stopped, so every monitor is refreshed in turn. With the default 5m warm interval a refresh can afford 37 calls (32 of them for anomalies), so on a project with 68 monitors each anomaly score is refreshed about every 10–15 minutes. Legacy mode has no list calls (3 calls per monitor) and refreshes every 60s, so each refresh covers 2 monitors and a 68-monitor project takes about 35 minutes; use tiered mode for large projects.
+- Monitors not refreshed keep their previous value: dashboards show older values, not gaps. `hyperping_mcp_monitors_not_refreshed{tier,metric}` shows how many monitors missed the last refresh, and `hyperping_mcp_calls_deferred_total` counts calls the budget held back.
+- A rate-limit reply is not retried: the refresh stops its remaining MCP calls and the budget pauses for the server's `retry_after_seconds` (or a minute).
+- A longer warm interval (`--warm-ttl`) or a higher budget refreshes more monitors per cycle. `0` disables a limit (not recommended).
 
 ### Multi-project deployments
 
@@ -458,6 +470,8 @@ that treated MTTA series as always-present should switch to
 | `hyperping_data_age_seconds` | Gauge | Seconds since last successful refresh of the tier; for a tier that has never succeeded, seconds since exporter start. | `tier`, `period` |
 | `hyperping_cache_ttl_seconds` | Gauge | Hot refresh interval: `--cache-ttl` in legacy mode, the effective hot TTL in tiered mode. | |
 | `hyperping_tier_ttl_seconds` | Gauge | Effective refresh interval of each active cache tier. Used by `HyperpingDataStale` for self-configuring per-tier thresholds. | `tier` |
+| `hyperping_mcp_monitors_not_refreshed` | Gauge | Monitors whose per-monitor MCP value was not refreshed in the last refresh (MCP call budget, a rate-limit reply or an error); they keep their previous value. | `tier` (`warm`, `legacy`), `metric` (`response_time`, `mtta`, `anomalies`) |
+| `hyperping_mcp_calls_deferred_total` | Counter | MCP calls a refresh planned but did not send because the call budget had no room before the refresh deadline, or the refresh stopped after a rate-limit reply. | |
 
 ---
 

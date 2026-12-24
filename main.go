@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -69,6 +70,12 @@ type config struct {
 
 	periods                string // raw --periods value (single-key mode); parsed into projects[0].Periods
 	disableMetricsEndpoint bool
+
+	// MCP call budget per project (0 disables that window). Hyperping
+	// documents 60 tool calls a minute and 600 an hour per project; the
+	// defaults leave room for other MCP clients on the same project.
+	mcpCallsPerMinute int
+	mcpCallsPerHour   int
 
 	// projects is the resolved list of per-project configurations. The
 	// legacy single-key path (--api-key / --api-key-file / HYPERPING_API_KEY
@@ -334,6 +341,8 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	flag.StringVar(&cfg.otlpHeaders, "otlp-headers", "", `Comma-separated key=value pairs for OTLP request headers (e.g. "Authorization=Bearer tok"). Env: OTEL_EXPORTER_OTLP_HEADERS.`)
 	flag.DurationVar(&cfg.otlpInterval, "otlp-interval", 60*time.Second, "OTLP push interval.")
 	flag.BoolVar(&cfg.otlpInsecure, "otlp-insecure", false, "Disable TLS for OTLP transport (dev/localhost only). Env: OTEL_EXPORTER_OTLP_INSECURE.")
+	flag.IntVar(&cfg.mcpCallsPerMinute, "mcp-calls-per-minute", 50, "Most MCP tool calls per project in any minute (Hyperping allows 60). 0 disables this limit. Env: HYPERPING_MCP_CALLS_PER_MINUTE.")
+	flag.IntVar(&cfg.mcpCallsPerHour, "mcp-calls-per-hour", 500, "Most MCP tool calls per project in any hour (Hyperping allows 600). Sets how many per-monitor MCP values each refresh can update; the rest keep their previous value and are refreshed in turn. 0 disables this limit. Env: HYPERPING_MCP_CALLS_PER_HOUR.")
 	flag.StringVar(&cfg.periods, "periods", "", `Comma-separated SLA report windows for single-key mode (allowed: 24h,7d,30d,90d,365d; default "24h,7d,30d"). hyperping_tenant_health_score requires 30d. Not valid with --projects-file (set periods per project). Env: HYPERPING_PERIODS.`)
 	flag.BoolVar(&cfg.disableMetricsEndpoint, "disable-metrics-endpoint", false, "Skip the Prometheus HTTP metrics endpoint entirely. Requires --otlp-endpoint. Push-only mode exports the monitor metrics plus API-client and MCP internals, build_info, project_ready and exporter_tier_disabled over OTLP; process_* and go_* are not exported. Env: HYPERPING_DISABLE_METRICS_ENDPOINT.")
 	flag.Parse()
@@ -363,6 +372,28 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	}
 	if cfg.periods == "" {
 		cfg.periods = os.Getenv("HYPERPING_PERIODS")
+	}
+	setFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	for _, b := range []struct {
+		name, env string
+		dst       *int
+	}{
+		{"mcp-calls-per-minute", "HYPERPING_MCP_CALLS_PER_MINUTE", &cfg.mcpCallsPerMinute},
+		{"mcp-calls-per-hour", "HYPERPING_MCP_CALLS_PER_HOUR", &cfg.mcpCallsPerHour},
+	} {
+		if v := os.Getenv(b.env); v != "" && !setFlags[b.name] {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				_, _ = fmt.Fprintf(stderr, "error: invalid %s %q: must be a whole number (--%s)\n", b.env, v, b.name)
+				return cfg, false
+			}
+			*b.dst = n
+		}
+		if *b.dst < 0 {
+			_, _ = fmt.Fprintf(stderr, "error: invalid --%s %d: must be >= 0 (0 disables the limit)\n", b.name, *b.dst)
+			return cfg, false
+		}
 	}
 	envDisable := os.Getenv("HYPERPING_DISABLE_METRICS_ENDPOINT")
 	if !cfg.disableMetricsEndpoint && (envDisable == "true" || envDisable == "1") {
@@ -1218,6 +1249,9 @@ func buildCollectors(cfg config, registry *prometheus.Registry, logger *slog.Log
 			collector.WithExcludePattern(q.excludeRx),
 			collector.WithMCPMetrics(q.mcpMx),
 			collector.WithPeriods(q.project.Periods),
+			// One budget per project: Hyperping counts MCP calls per
+			// project, across every tier.
+			collector.WithMCPBudget(collector.NewMCPBudget(cfg.mcpCallsPerMinute, cfg.mcpCallsPerHour)),
 		}
 		if cfg.cacheMode == "tiered" {
 			hot, warm, cold := effectiveTierTTLs(q.project, cfg)
