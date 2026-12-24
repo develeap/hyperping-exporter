@@ -320,3 +320,36 @@ func TestFetchMcpDataForTier_429BackoffAbortsOnContext(t *testing.T) {
 	require.NoError(t, err)
 	assert.Less(t, time.Since(start), 3*time.Second)
 }
+
+// A failed ListMaintenance keeps the previous maintenance windows for a few
+// ticks, like outages: an empty list would set in_maintenance=0 for every
+// monitor and let HyperpingMonitorDown page for monitors under maintenance.
+// Past the bound the state is unknown: dropped, and scrape_success=0.
+func TestTieredRefresher_MaintenanceRetentionIsBounded(t *testing.T) {
+	api := &mockAPI{
+		monitors:           []hyperping.Monitor{{UUID: "mon_1", Name: "Web", Status: "down"}},
+		maintenanceWindows: []hyperping.Maintenance{{UUID: "mw_1", Status: "ongoing", Monitors: []string{"mon_1"}}},
+	}
+	tr := newTieredRefresherForTest(api)
+	tr.refreshHot(context.Background())
+	require.True(t, tr.buildCollectorSnapshot().maintenanceIndex["mon_1"])
+
+	api.maintenanceErr = errors.New("maintenance down")
+	for i := 0; i < maxOutageRetentionTicks; i++ {
+		tr.refreshHot(context.Background())
+		snap := tr.buildCollectorSnapshot()
+		require.True(t, snap.maintenanceIndex["mon_1"], "failure %d is within the retention window", i+1)
+		require.True(t, snap.scrapeOK)
+	}
+
+	tr.refreshHot(context.Background())
+	snap := tr.buildCollectorSnapshot()
+	assert.False(t, snap.maintenanceIndex["mon_1"], "maintenance state past the retention bound is dropped")
+	assert.False(t, snap.scrapeOK, "dropping unknown maintenance state surfaces as scrape_success=0")
+
+	api.maintenanceErr = nil
+	tr.refreshHot(context.Background())
+	snap = tr.buildCollectorSnapshot()
+	assert.True(t, snap.maintenanceIndex["mon_1"], "recovery restores the windows")
+	assert.True(t, snap.scrapeOK)
+}

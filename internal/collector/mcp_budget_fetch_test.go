@@ -550,3 +550,28 @@ func TestLegacyMCP_PausedMonitorsAreSkipped(t *testing.T) {
 	assert.Equal(t, 2, rec.count("get_monitor_anomalies"))
 	assert.Equal(t, 2, rec.count("get_monitor_response_time"))
 }
+
+// A monitor missing from a successful response-time reply (paused past the
+// 24h window, or no data yet) is still current: the whole batch counts as
+// refreshed, like MTTA, so its age stays bounded instead of growing forever.
+func TestWarmMCP_OldestValueAgeBoundedForMonitorsMissingFromReport(t *testing.T) {
+	tr, m := budgetedRefresher(t, newRecordingMCP(), nil, 5*time.Minute)
+	clk := &fakeBudgetClock{now: time.Now()}
+	m.Freshness.now = clk.Now
+	tr.mcp = hyperping.NewMCPClient(&funcMCPTransport{call: func(ctx context.Context, tool string, args map[string]any) (any, error) {
+		if tool == "get_monitor_response_time" {
+			return map[string]any{"avgResponseTime": 1.0, "monitors": []any{map[string]any{"uuid": "mon_000", "avgResponseTime": 0.5}}}, nil
+		}
+		return newRecordingMCP().call(ctx, tool, args)
+	}})
+	mons := monitorsN(2)
+	mons[1].Paused = true
+	for i := 0; i < 3; i++ {
+		_, err := tr.fetchMcpDataForTier(context.Background(), mons, "warm")
+		require.NoError(t, err)
+		_ = clk.Sleep(context.Background(), time.Hour)
+	}
+	age, ok := m.Freshness.oldestAge("warm", "response_time")
+	require.True(t, ok)
+	assert.InDelta(t, time.Hour.Seconds(), age.Seconds(), 1, "bounded by the refresh interval, not growing")
+}

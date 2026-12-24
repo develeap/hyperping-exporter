@@ -68,6 +68,8 @@ type tieredRefresher struct {
 	// outageFailStreak counts consecutive refreshHot ticks whose ListOutages
 	// failed; guarded by hotMu. See maxOutageRetentionTicks.
 	outageFailStreak int
+	// maintFailStreak is the same for ListMaintenance; guarded by hotMu.
+	maintFailStreak int
 
 	// periods is the per-collector list of configured SLA report windows.
 	// The cold-tier refresh uses this to decide which long-window reports
@@ -333,9 +335,29 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 		t.logger.Warn("hot tier list incidents failed", "tier", "hot", "error", incErr)
 		incidents = nil
 	}
+	// A maintenance-list error retains the previous active windows, bounded
+	// like outages: an empty list would set in_maintenance=0 for every
+	// monitor and let HyperpingMonitorDown page for monitors under
+	// maintenance. Past the bound the state is unknown: dropped, and the
+	// cycle reports scrape_success=0.
+	var retainedMaintenance []hyperping.Maintenance
+	maintUnknown := false
 	if maintErr != nil {
-		t.logger.Warn("hot tier list maintenance failed", "tier", "hot", "error", maintErr)
+		t.maintFailStreak++
 		fullMaintenance = nil
+		if t.maintFailStreak > maxOutageRetentionTicks {
+			maintUnknown = true
+			t.logger.Error("hot tier list maintenance keeps failing; dropping retained maintenance windows", "tier", "hot",
+				"consecutive_failures", t.maintFailStreak, "error", maintErr)
+		} else {
+			t.logger.Warn("hot tier list maintenance failed; retaining previous maintenance windows", "tier", "hot",
+				"consecutive_failures", t.maintFailStreak, "error", maintErr)
+			if prev := t.hot.Load(); prev != nil {
+				retainedMaintenance = prev.activeMaintenance
+			}
+		}
+	} else {
+		t.maintFailStreak = 0
 	}
 
 	// Apply exclusion filter before computing the snapshot so excluded
@@ -358,6 +380,9 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 			activeMaintenance = append(activeMaintenance, w)
 		}
 	}
+	if maintErr != nil {
+		activeMaintenance = append(activeMaintenance, retainedMaintenance...)
+	}
 
 	snap := &hotSnapshot{
 		monitors:          kept,
@@ -371,7 +396,7 @@ func (t *tieredRefresher) refreshHot(ctx context.Context) {
 	}
 	t.hot.Store(snap)
 	t.hotReady.Store(true)
-	t.hotLastFailed.Store(outagesUnknown)
+	t.hotLastFailed.Store(outagesUnknown || maintUnknown)
 	t.hotLastSuccess.Store(snap.refreshedAt.Unix())
 
 	t.logger.Info("hot tier refreshed",
@@ -873,13 +898,15 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 					}
 				} else {
 					run.successes.Add(1)
+					// A monitor missing from a successful reply (paused,
+					// no data in 24h) keeps its value and is still current.
+					fresh.mark(tier, "response_time", uuids...)
 					if report != nil {
 						want := uuidSet(uuids)
 						mu.Lock()
 						for _, e := range report.Monitors {
 							if _, ok := want[e.UUID]; ok {
 								res.responseTime[e.UUID] = e.AvgResponseTime
-								fresh.mark(tier, "response_time", e.UUID)
 							}
 						}
 						mu.Unlock()

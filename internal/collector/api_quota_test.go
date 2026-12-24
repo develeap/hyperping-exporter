@@ -283,3 +283,20 @@ func TestAPIQuota_ReserveFloorUntilHistoryFills(t *testing.T) {
 	ok, _ = q.takeMCP()
 	assert.True(t, ok)
 }
+
+// A call the quota allowed but the budget then skipped never reached the
+// server: its decrement is refunded so the local count doesn't drift.
+func TestCallMcp_BudgetSkipRefundsQuota(t *testing.T) {
+	q, _, _ := newTestQuota(t)
+	q.observe(800, 700, time.Hour)
+	b := NewMCPBudget(50, 450)
+	b.Pause(time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := callMcpWithBackoff(ctx, newTestLogger(), time.Millisecond, b, q, func(context.Context) error { return nil })
+	require.ErrorIs(t, err, ErrMCPBudgetExhausted)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	assert.Equal(t, 700, q.remaining)
+	assert.Equal(t, 0, q.mcpSinceHdr)
+}

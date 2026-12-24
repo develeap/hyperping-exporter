@@ -715,6 +715,7 @@ func callMcpWithBackoff(ctx context.Context, logger *slog.Logger, base time.Dura
 			return ErrMCPBudgetExhausted
 		}
 		if err := budget.Wait(ctx); err != nil {
+			quota.refundMCP() // never reached the server
 			return err
 		}
 		opCtx, cancel := context.WithTimeout(ctx, mcpPerCallTimeout)

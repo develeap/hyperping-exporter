@@ -481,7 +481,7 @@ that treated MTTA series as always-present should switch to
 | `hyperping_monitors` | Gauge | Visible monitors (post `--exclude-name-pattern`). | |
 | `hyperping_excluded_monitors` | Gauge | Monitors filtered out by `--exclude-name-pattern` (0 when no pattern set). | |
 | `hyperping_healthchecks` | Gauge | Total healthchecks discovered. | |
-| `hyperping_scrape_success` | Gauge | 1 if last API scrape succeeded. Also 0 when outage state is unknown after repeated ListOutages failures (tiered mode: more than 5 consecutive hot ticks), while monitors still publish. | |
+| `hyperping_scrape_success` | Gauge | 1 if last API scrape succeeded. Also 0 when outage or maintenance state is unknown after repeated ListOutages or ListMaintenance failures (tiered mode: more than 5 consecutive hot ticks), while monitors still publish. Until then the previous outage set and maintenance windows are kept. | |
 | `hyperping_scrape_duration_seconds` | Gauge | Duration of last scrape. | |
 | `hyperping_data_age_seconds` | Gauge | Seconds since last successful refresh of the tier; for a tier that has never succeeded, seconds since exporter start. | `tier`, `period` |
 | `hyperping_cache_ttl_seconds` | Gauge | Hot refresh interval: `--cache-ttl` in legacy mode, the effective hot TTL in tiered mode. | |

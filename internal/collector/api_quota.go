@@ -309,6 +309,20 @@ func (q *APIQuota) restReserveLocked(now time.Time) int {
 	return projected + max(5, q.limit/50)
 }
 
+// refundMCP gives back a takeMCP decrement for a call that was then not
+// sent (skipped by the budget).
+func (q *APIQuota) refundMCP() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.mcpSinceHdr > 0 {
+		q.mcpSinceHdr--
+		q.remaining++
+	}
+}
+
 // takeMCP reports whether one MCP call may spend quota now and, if so,
 // counts it against the remaining quota until the next header corrects
 // it. When it may not, wait is the time to the window reset.

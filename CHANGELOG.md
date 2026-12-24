@@ -56,6 +56,18 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Tiered mode: a failed `ListMaintenance` keeps the previous active
+  maintenance windows for up to 5 hot ticks, like outages, instead of
+  emptying them. An empty list set `hyperping_monitor_in_maintenance` to 0
+  for every monitor, so `HyperpingMonitorDown` could page for monitors under
+  maintenance. Past the bound the windows are dropped and
+  `hyperping_scrape_success` is 0.
+- `hyperping_mcp_oldest_value_age_seconds{metric="response_time"}` counts
+  every monitor of a successful call as refreshed, like MTTA, so a monitor
+  missing from the reply (paused past 24h, or no data yet) no longer makes
+  it grow forever.
+- A call the REST quota allowed but the budget then skipped gives its
+  quota count back, so the local count doesn't drift between headers.
 - A failed cold-tier MTTA call (for example a 429) keeps the previous
   window's values, like a skipped one, instead of dropping every monitor's
   `hyperping_monitor_mtta_seconds{period=...}` until the next success.
