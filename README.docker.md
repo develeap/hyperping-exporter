@@ -126,8 +126,8 @@ configuration.
 
 | Tag | Description |
 |-----|-------------|
-| `latest` | Latest stable release (currently `1.3.1`) |
-| `1.3.1`, `1.3.0`, ... | Pinned version |
+| `latest` | Latest stable release (see [GitHub releases](https://github.com/develeap/hyperping-exporter/releases)) |
+| `1.10.0`, `1.9.0`, ... | Pinned version (recommended; or pin the digest from the release notes) |
 | `v1` | Latest 1.x release |
 
 Multi-arch: `linux/amd64` and `linux/arm64`.

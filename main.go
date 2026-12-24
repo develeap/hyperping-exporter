@@ -1120,7 +1120,7 @@ func run() int {
 			}
 		}()
 		logger.Info("OTLP push enabled",
-			"endpoint", cfg.otlpEndpoint,
+			"endpoint", otelpush.RedactEndpoint(cfg.otlpEndpoint),
 			"protocol", cfg.otlpProtocol,
 			"interval", cfg.otlpInterval,
 		)

@@ -118,9 +118,9 @@ groups:
             up in others — likely a regional infrastructure issue rather than a complete
             outage. Check hyperping_monitor_up_by_region to identify the affected regions.
 
-  # MCP-derived alerts. These require --mcp-url to be configured on the exporter;
-  # without MCP the source metrics are not emitted and the alerts are silently
-  # dormant (no series → no eval → no fire), which is the correct behaviour.
+  # MCP-derived alerts. MCP is always on; a monitor whose MCP value has not
+  # been fetched yet has no series, so these stay dormant for it (no series ->
+  # no eval -> no fire), which is the correct behaviour.
   - name: hyperping_mcp
     interval: 5m
     rules:
@@ -139,16 +139,19 @@ groups:
             recent outage patterns.
 
       # MTTA in seconds. 600s = 10 minutes is a generous default; tighten for
-      # services that page and need faster acknowledgement.
+      # services that page and need faster acknowledgement. The series carries
+      # a period label (24h, 7d, 30d, ...); without a filter one slow week
+      # would page once per configured period, and long windows would keep it
+      # firing for weeks after the problem is fixed.
       - alert: HyperpingMonitorMTTAHigh
-        expr: hyperping_monitor_mtta_seconds > 600
+        expr: hyperping_monitor_mtta_seconds{period="24h"} > 600
         for: 1h
         labels:
           severity: warning
         annotations:
           summary: "High MTTA on {{ $labels.name }}"
           description: >-
-            Monitor {{ $labels.name }} ({{ $labels.uuid }}) mean time-to-acknowledge is
+            Monitor {{ $labels.name }} ({{ $labels.uuid }}) 24h mean time-to-acknowledge is
             {{ $value | humanizeDuration }} (threshold: 10m). On-call response may need
             attention.
 
@@ -255,6 +258,22 @@ groups:
   - name: hyperping_exporter
     interval: 1m
     rules:
+      # The exporter itself is not being scraped (crashed, not ready, network,
+      # wrong Service). Every other alert here is silent then, because their
+      # series stop. Adjust the job matcher if your scrape job is named
+      # differently (the chart's ServiceMonitor uses the Service name, which
+      # contains "hyperping-exporter").
+      - alert: HyperpingExporterDown
+        expr: up{job=~".*hyperping-exporter.*"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Hyperping exporter {{ $labels.instance }} is down"
+          description: >-
+            Prometheus has not been able to scrape the hyperping-exporter target {{ $labels.instance }}
+            (job {{ $labels.job }}) for 5 minutes. No Hyperping metric or alert is current.
+
       - alert: HyperpingExporterScrapeFailure
         expr: hyperping_scrape_success == 0
         for: 5m
@@ -323,16 +342,15 @@ groups:
 #   # When the exporter cannot scrape, suppress all downstream hyperping alerts.
 #   # They are either stale or redundant with the scrape failure alert itself.
 #   #
-#   # NOTE: equal: [] means a single ExporterScrapeFailure inhibits ALL hyperping
-#   # monitor alerts regardless of cluster or instance label. In a multi-cluster
-#   # deployment add `equal: [cluster]` (or whichever label scopes your instances)
-#   # to prevent one cluster's scrape failure from suppressing alerts from other clusters.
+#   # Scoped by project: every exporter series carries a `project` label, so
+#   # one project's scrape failure only suppresses that project's alerts. In a
+#   # multi-cluster deployment add your instance-scoping label as well, for
+#   # example `equal: [project, cluster]`.
 #   - source_matchers:
 #       - alertname = "HyperpingExporterScrapeFailure"
 #     target_matchers:
 #       - alertname =~ "HyperpingMonitor.*|HyperpingHealthcheck.*|HyperpingTenant.*|HyperpingSSL.*"
-#     equal: []
-#     # Multi-cluster example: equal: [cluster]
+#     equal: [project]
 #
 #   # HyperpingOutageStateUnknown must NOT be added to the target regexp above: it
 #   # reports that outage alerts cannot be trusted and has to keep paging while
@@ -344,4 +362,4 @@ groups:
 #       - alertname = "HyperpingTenantHealthCritical"
 #     target_matchers:
 #       - alertname = "HyperpingTenantHealthDegraded"
-#     equal: []
+#     equal: [project]

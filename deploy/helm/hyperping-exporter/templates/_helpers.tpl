@@ -73,6 +73,41 @@ typed inputs that would otherwise leak `%!s(int=N)` artefacts.
 Usage:
   {{ include "hyperping-exporter.arg" (list "--flag" .Values.path.to.scalar) }}
 */}}
+{{/*
+image renders repository:tag, plus @digest when image.digest is set (the
+runtime then pulls by digest; the tag stays for readability).
+*/}}
+{{- define "hyperping-exporter.image" -}}
+{{- $ref := printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) -}}
+{{- with .Values.image.digest -}}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" .) -}}
+{{- fail (printf "image.digest must look like sha256:<64 hex>; got %q." .) -}}
+{{- end -}}
+{{- $ref = printf "%s@%s" $ref . -}}
+{{- end -}}
+{{- $ref -}}
+{{- end -}}
+
+{{/*
+nonNegInt renders a non-negative integer value, or fails the render.
+Input: (list "<name for the message>" <value>). Accepts YAML integers and
+numeric strings (--set-string); rejects words, negatives and fractions.
+Sprig's int would turn "fifty" into 0, which the binary reads as "no
+limit", so a typo must not render.
+*/}}
+{{- define "hyperping-exporter.nonNegInt" -}}
+{{- $name := index . 0 -}}
+{{- $v := index . 1 -}}
+{{- $k := kindOf $v -}}
+{{- if and (eq $k "string") (regexMatch "^[0-9]+$" $v) -}}
+{{- $v -}}
+{{- else if and (has $k (list "int" "int64" "float64")) (ge (float64 $v) 0.0) (eq (float64 $v) (float64 (int64 $v))) -}}
+{{- int64 $v -}}
+{{- else -}}
+{{- fail (printf "%s must be a non-negative integer (0 disables the limit); got %v (kind %s)." $name $v $k) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "hyperping-exporter.arg" -}}
 {{- $flag := index . 0 -}}
 {{- $val := index . 1 -}}
@@ -445,10 +480,10 @@ this project. Rendered only when set (0 included, it disables a limit);
 absent keys inherit the global flags.
 */}}
 {{- if and (hasKey $p "mcpCallsPerMinute") (not (kindIs "invalid" $p.mcpCallsPerMinute)) }}
-  mcpCallsPerMinute: {{ int $p.mcpCallsPerMinute }}
+  mcpCallsPerMinute: {{ include "hyperping-exporter.nonNegInt" (list (printf "config.projects[%d].mcpCallsPerMinute" $i) $p.mcpCallsPerMinute) }}
 {{- end }}
 {{- if and (hasKey $p "mcpCallsPerHour") (not (kindIs "invalid" $p.mcpCallsPerHour)) }}
-  mcpCallsPerHour: {{ int $p.mcpCallsPerHour }}
+  mcpCallsPerHour: {{ include "hyperping-exporter.nonNegInt" (list (printf "config.projects[%d].mcpCallsPerHour" $i) $p.mcpCallsPerHour) }}
 {{- end }}
 {{ end -}}
 {{- end -}}

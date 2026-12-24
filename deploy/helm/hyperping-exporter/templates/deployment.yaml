@@ -72,7 +72,7 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: {{ .Chart.Name }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: {{ include "hyperping-exporter.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - {{ include "hyperping-exporter.arg" (list "--listen-address" (printf ":%v" .Values.service.port)) }}
@@ -99,10 +99,10 @@ spec:
             - {{ include "hyperping-exporter.arg" (list "--mcp-url" .Values.config.mcpUrl) }}
             {{- end }}
             {{- if not (kindIs "invalid" .Values.config.mcpCallsPerMinute) }}
-            - {{ include "hyperping-exporter.arg" (list "--mcp-calls-per-minute" (int .Values.config.mcpCallsPerMinute)) }}
+            - {{ include "hyperping-exporter.arg" (list "--mcp-calls-per-minute" (include "hyperping-exporter.nonNegInt" (list "config.mcpCallsPerMinute" .Values.config.mcpCallsPerMinute))) }}
             {{- end }}
             {{- if not (kindIs "invalid" .Values.config.mcpCallsPerHour) }}
-            - {{ include "hyperping-exporter.arg" (list "--mcp-calls-per-hour" (int .Values.config.mcpCallsPerHour)) }}
+            - {{ include "hyperping-exporter.arg" (list "--mcp-calls-per-hour" (include "hyperping-exporter.nonNegInt" (list "config.mcpCallsPerHour" .Values.config.mcpCallsPerHour))) }}
             {{- end }}
             {{- if (.Values.otlp | default dict).endpoint }}
             - {{ include "hyperping-exporter.arg" (list "--otlp-endpoint" .Values.otlp.endpoint) }}
@@ -208,6 +208,9 @@ spec:
         # /etc/hyperping/api-key-<id> are all available off one mount.
         - name: projects-file
           projected:
+            # 0440 (octal; 288 decimal): owner and the pod's fsGroup can
+            # read the API key files, nobody else.
+            defaultMode: 288
             sources:
               - secret:
                   name: {{ include "hyperping-exporter.fullname" . }}

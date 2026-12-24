@@ -21,6 +21,12 @@ image:
   # without a chart change. Operators pinning a specific binary should set
   # this tag explicitly rather than relying on appVersion drift.
   tag: ""
+  # Optional image digest (sha256:<64 hex>). When set the image renders as
+  # repository:tag@digest and the runtime pulls by digest, so a re-pushed
+  # tag cannot change what runs. Find it with
+  # `crane digest khaledsalhabdeveleap/hyperping-exporter:<tag>` or on the
+  # GitHub release notes.
+  digest: ""
 
 imagePullSecrets: []
 nameOverride: ""
@@ -528,8 +534,9 @@ networkPolicy:
     namespace: kube-system
     podLabels: {}
   # API egress rule. Default permits TCP/443 to 0.0.0.0/0 except the
-  # RFC1918 private ranges, which blocks intra-cluster lateral movement
-  # while keeping the public Hyperping API reachable. Operators routing
+  # RFC1918 private ranges and link-local 169.254.0.0/16 (cloud metadata
+  # endpoints such as 169.254.169.254), which blocks intra-cluster lateral
+  # movement while keeping the public Hyperping API reachable. Operators routing
   # api.hyperping.io through an in-cluster egress gateway in RFC1918
   # space should set `except: []` to permit the gateway endpoint.
   egress:
@@ -538,6 +545,7 @@ networkPolicy:
       - 10.0.0.0/8
       - 172.16.0.0/12
       - 192.168.0.0/16
+      - 169.254.0.0/16
     port: 443
   # FQDN-restricted egress via CiliumNetworkPolicy. Requires Cilium 1.14+.
   # When enabled, the vanilla NetworkPolicy template is suppressed and a

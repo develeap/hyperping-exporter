@@ -25,12 +25,10 @@ services:
         limits:
           cpus: "0.50"
           memory: 128M
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:9312/readyz"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
+    # No healthcheck: the image is distroless (no shell, wget or curl) and
+    # the binary has no self-probe mode, so a CMD healthcheck could never
+    # pass. Readiness is at http://127.0.0.1:9312/readyz, and Prometheus
+    # watches the exporter through `up` (HyperpingExporterDown).
 
   prometheus:
     image: prom/prometheus:v2.55.0

@@ -1202,6 +1202,12 @@ func TestSanitizeURL(t *testing.T) {
 		{"strip: at before separator", "@://u:p@host", "@://host"},
 		{"strip: at in non-RFC prefix", "x@1http://u:p@host/p", "x@1http://host/p"},
 		{"strip: bracketed prefix", "[::1]://u:p@host/p", "[::1]://host/p"},
+		// '#' or '?' inside the password: userinfo is stripped before the
+		// query/fragment trim, which used to leave "https://user:pa".
+		{"leak: hash in password", "https://user:pa#ss@host/p", "https://host/p"},
+		{"leak: question mark in password", "https://user:pa?ss@host/p?q=1", "https://host/p"},
+		{"leak: hash in password, schemeless", "user:pa#ss@host/p", "host/p"},
+		{"leak: hash in password, parse error", "https://user:pa#ss@host/%ZZ", "https://host/%ZZ"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1217,7 +1223,7 @@ func TestSanitizeURL(t *testing.T) {
 func TestSanitizeURL_NeverLeaksSecret(t *testing.T) {
 	prefixes := []string{"", "//", "http://", "https://", "tcp://", "http:/", "svc+x.y://", " http://", "\thttp://", "my_svc://", "<http://", "(tcp)://", "1http://", "://", "x@1http://", "a@ b://", "[::1]://"}
 	users := []string{"user", "tok3n", "a.b-c_d"}
-	passes := []string{"", "pw", "p/ss", "p:ss", "p@ss", "a://b", "x/y/z", "9a/9", "S3cr3t!/:@//"}
+	passes := []string{"", "pw", "p/ss", "p:ss", "p@ss", "a://b", "x/y/z", "9a/9", "S3cr3t!/:@//", "pa#ss", "p?ss", "a#b?c"}
 	hosts := []string{"host", "host:8443", "[::1]:8080", "example.com"}
 	paths := []string{"", "/", "/p", "/a/b"}
 	for _, pre := range prefixes {
