@@ -121,6 +121,17 @@ config:
   # config.projects aborts the render (set `periods` per project there).
   #   periods: ["24h", "7d", "30d"]
   periods: []
+  # Optional: MCP call budget per project. Hyperping allows 60 MCP tool calls
+  # a minute and 600 an hour per project; unset (null) keeps the binary
+  # defaults of 50 and 450, leaving room for other MCP clients on the same
+  # project and for the REST calls (MCP calls count toward the 800/h REST
+  # quota too). The hourly budget decides how many per-monitor MCP values
+  # (anomalies above all) each refresh can update; the rest keep their
+  # previous value and are refreshed in turn. 0 disables a limit.
+  # Each config.projects entry may set its own mcpCallsPerMinute /
+  # mcpCallsPerHour (for example a project with a higher Hyperping quota).
+  mcpCallsPerMinute: null
+  mcpCallsPerHour: null
   # Optional: custom Hyperping MCP server URL. The binary validates the scheme
   # (must start with `https://` or `http://localhost`) at startup; the chart
   # passes the value through unchanged. Leave empty to use the official

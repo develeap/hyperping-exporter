@@ -19,6 +19,7 @@ import (
 	"os/signal"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -70,6 +71,12 @@ type config struct {
 	periods                string // raw --periods value (single-key mode); parsed into projects[0].Periods
 	disableMetricsEndpoint bool
 
+	// MCP call budget per project (0 disables that window). Hyperping
+	// documents 60 tool calls a minute and 600 an hour per project; the
+	// defaults leave room for other MCP clients on the same project.
+	mcpCallsPerMinute int
+	mcpCallsPerHour   int
+
 	// projects is the resolved list of per-project configurations. The
 	// legacy single-key path (--api-key / --api-key-file / HYPERPING_API_KEY
 	// without --projects-file) synthesises a single entry with ID="default"
@@ -119,6 +126,26 @@ type projectConfig struct {
 	// cache: block) emits no series for that period; this is the same
 	// "tier-disabled" semantic introduced in chart 1.7.0.
 	Periods []string `yaml:"periods"`
+
+	// MCPCallsPerMinute / MCPCallsPerHour optionally override the global
+	// --mcp-calls-per-minute / --mcp-calls-per-hour for this project
+	// (Hyperping quotas differ per project). Pointers: absent inherits
+	// the global value, 0 disables that limit.
+	MCPCallsPerMinute *int `yaml:"mcpCallsPerMinute"`
+	MCPCallsPerHour   *int `yaml:"mcpCallsPerHour"`
+}
+
+// effectiveMCPCallBudget returns the MCP call limits for project p: its own
+// override when set, otherwise the global flag values.
+func effectiveMCPCallBudget(p projectConfig, cfg config) (perMinute, perHour int) {
+	perMinute, perHour = cfg.mcpCallsPerMinute, cfg.mcpCallsPerHour
+	if p.MCPCallsPerMinute != nil {
+		perMinute = *p.MCPCallsPerMinute
+	}
+	if p.MCPCallsPerHour != nil {
+		perHour = *p.MCPCallsPerHour
+	}
+	return perMinute, perHour
 }
 
 // projectCacheOverride is one optional `cache:` block on a project entry.
@@ -334,6 +361,8 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	flag.StringVar(&cfg.otlpHeaders, "otlp-headers", "", `Comma-separated key=value pairs for OTLP request headers (e.g. "Authorization=Bearer tok"). Env: OTEL_EXPORTER_OTLP_HEADERS.`)
 	flag.DurationVar(&cfg.otlpInterval, "otlp-interval", 60*time.Second, "OTLP push interval.")
 	flag.BoolVar(&cfg.otlpInsecure, "otlp-insecure", false, "Disable TLS for OTLP transport (dev/localhost only). Env: OTEL_EXPORTER_OTLP_INSECURE.")
+	flag.IntVar(&cfg.mcpCallsPerMinute, "mcp-calls-per-minute", 50, "Most MCP tool calls per project in any minute (Hyperping allows 60). 0 disables this limit. Env: HYPERPING_MCP_CALLS_PER_MINUTE.")
+	flag.IntVar(&cfg.mcpCallsPerHour, "mcp-calls-per-hour", 450, "Most MCP tool calls per project in any hour (Hyperping allows 600, and MCP calls also count toward the 800/h REST quota). Sets how many per-monitor MCP values each refresh can update; the rest keep their previous value and are refreshed in turn. 0 disables this limit. Env: HYPERPING_MCP_CALLS_PER_HOUR.")
 	flag.StringVar(&cfg.periods, "periods", "", `Comma-separated SLA report windows for single-key mode (allowed: 24h,7d,30d,90d,365d; default "24h,7d,30d"). hyperping_tenant_health_score requires 30d. Not valid with --projects-file (set periods per project). Env: HYPERPING_PERIODS.`)
 	flag.BoolVar(&cfg.disableMetricsEndpoint, "disable-metrics-endpoint", false, "Skip the Prometheus HTTP metrics endpoint entirely. Requires --otlp-endpoint. Push-only mode exports the monitor metrics plus API-client and MCP internals, build_info, project_ready and exporter_tier_disabled over OTLP; process_* and go_* are not exported. Env: HYPERPING_DISABLE_METRICS_ENDPOINT.")
 	flag.Parse()
@@ -363,6 +392,28 @@ func parseConfigOut(stderr io.Writer) (config, bool) {
 	}
 	if cfg.periods == "" {
 		cfg.periods = os.Getenv("HYPERPING_PERIODS")
+	}
+	setFlags := map[string]bool{}
+	flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+	for _, b := range []struct {
+		name, env string
+		dst       *int
+	}{
+		{"mcp-calls-per-minute", "HYPERPING_MCP_CALLS_PER_MINUTE", &cfg.mcpCallsPerMinute},
+		{"mcp-calls-per-hour", "HYPERPING_MCP_CALLS_PER_HOUR", &cfg.mcpCallsPerHour},
+	} {
+		if v := os.Getenv(b.env); v != "" && !setFlags[b.name] {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				_, _ = fmt.Fprintf(stderr, "error: invalid %s %q: must be a whole number (--%s)\n", b.env, v, b.name)
+				return cfg, false
+			}
+			*b.dst = n
+		}
+		if *b.dst < 0 {
+			_, _ = fmt.Fprintf(stderr, "error: invalid --%s %d: must be >= 0 (0 disables the limit)\n", b.name, *b.dst)
+			return cfg, false
+		}
 	}
 	envDisable := os.Getenv("HYPERPING_DISABLE_METRICS_ENDPOINT")
 	if !cfg.disableMetricsEndpoint && (envDisable == "true" || envDisable == "1") {
@@ -607,6 +658,14 @@ func loadProjectsFile(path, globalMCPURL, globalExcludeNamePattern string, globa
 			return nil, fmt.Errorf("--projects-file: project %q %w", p.ID, err)
 		}
 		p.Periods = periods
+		for _, lim := range []struct {
+			key string
+			val *int
+		}{{"mcpCallsPerMinute", p.MCPCallsPerMinute}, {"mcpCallsPerHour", p.MCPCallsPerHour}} {
+			if lim.val != nil && *lim.val < 0 {
+				return nil, fmt.Errorf("--projects-file: project %q invalid %s %d: must be >= 0 (0 disables the limit)", p.ID, lim.key, *lim.val)
+			}
+		}
 	}
 	// Per-project cache override validation is consolidated into a single
 	// pass over the parsed list so an operator with multiple typos gets
@@ -1218,6 +1277,9 @@ func buildCollectors(cfg config, registry *prometheus.Registry, logger *slog.Log
 			collector.WithExcludePattern(q.excludeRx),
 			collector.WithMCPMetrics(q.mcpMx),
 			collector.WithPeriods(q.project.Periods),
+			// One budget per project: Hyperping counts MCP calls per
+			// project, across every tier.
+			collector.WithMCPBudget(collector.NewMCPBudget(effectiveMCPCallBudget(q.project, cfg))),
 		}
 		if cfg.cacheMode == "tiered" {
 			hot, warm, cold := effectiveTierTTLs(q.project, cfg)
@@ -1253,6 +1315,7 @@ func logEffectiveTierConfig(cfg config, logger *slog.Logger) {
 	for _, p := range cfg.projects {
 		hot, warm, cold := effectiveTierTTLs(p, cfg)
 		hotE, warmE, coldE := effectiveTierEnabled(p)
+		perMin, perHour := effectiveMCPCallBudget(p, cfg)
 		// v1.8.0: surface the per-project periods slice + the
 		// period->tier mapping so operators can read the effective
 		// multi-period configuration without grepping the binary.
@@ -1270,6 +1333,8 @@ func logEffectiveTierConfig(cfg config, logger *slog.Logger) {
 			"cold_enabled", coldE,
 			"periods", p.Periods,
 			"period_tier_mapping", periodMap,
+			"mcp_calls_per_minute", perMin,
+			"mcp_calls_per_hour", perHour,
 		)
 	}
 }

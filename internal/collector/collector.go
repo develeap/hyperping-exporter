@@ -104,6 +104,14 @@ func WithMCPMetrics(m *MCPMetrics) Option {
 	}
 }
 
+// WithMCPBudget paces this collector's MCP calls with b (shared by every
+// tier of the project). nil disables pacing.
+func WithMCPBudget(b *MCPBudget) Option {
+	return func(c *Collector) {
+		c.mcpBudget = b
+	}
+}
+
 // WithProject sets the value of the `project` constLabel emitted on every
 // metric Desc this Collector produces. Empty string collapses to "default"
 // so legacy single-project deployments still see a stable label set on
@@ -425,6 +433,11 @@ type Collector struct {
 	mcpMetrics     *MCPMetrics // optional; nil-safe
 	cacheTTL       time.Duration
 	mcpBackoffBase time.Duration
+	// mcpBudget paces this project's MCP calls; nil means no pacing.
+	mcpBudget *MCPBudget
+	// legacyMcpCursor rotates which monitors a budget-limited legacy
+	// refresh covers first; guarded by the refresh being serialised.
+	legacyMcpCursor int
 	logger         *slog.Logger
 	excludePattern *regexp.Regexp
 	project        string // resolved via resolveProjectID at NewCollector time
@@ -666,19 +679,35 @@ const (
 // Other errors, and the final rate-limit error, are returned as-is. The
 // backoff sleep ends as soon as ctx does.
 func (c *Collector) callMcp(ctx context.Context, call func(ctx context.Context) error) error {
-	return callMcpWithBackoff(ctx, c.logger, c.mcpBackoffBase, call)
+	return callMcpWithBackoff(ctx, c.logger, c.mcpBackoffBase, c.mcpBudget, call)
 }
 
 // callMcpWithBackoff is the shared implementation behind Collector.callMcp
 // and the tiered refresher's MCP calls.
-func callMcpWithBackoff(ctx context.Context, logger *slog.Logger, base time.Duration, call func(ctx context.Context) error) error {
+//
+// With a budget, every call first waits for a slot (ErrMCPBudgetExhausted
+// when none is free before ctx's deadline), and a rate-limit reply is not
+// retried: the budget is paused for the server's retry-after (or a minute,
+// doubling for each such reply in a row up to 16) and the error returned, so a refresh stops spending calls the server
+// would reject.
+func callMcpWithBackoff(ctx context.Context, logger *slog.Logger, base time.Duration, budget *MCPBudget, call func(ctx context.Context) error) error {
 	if base <= 0 {
 		base = defaultMcpBackoff
 	}
 	for attempt := 1; ; attempt++ {
+		if err := budget.Wait(ctx); err != nil {
+			return err
+		}
 		opCtx, cancel := context.WithTimeout(ctx, mcpPerCallTimeout)
 		err := call(opCtx)
 		cancel()
+		if err != nil && budget != nil && isMcpRateLimited(err) {
+			budget.RateLimited(err)
+			return err
+		}
+		if err == nil {
+			budget.Succeeded()
+		}
 		if err == nil || !isMcpRateLimited(err) || attempt >= mcpMaxAttempts || ctx.Err() != nil {
 			return err
 		}
@@ -798,19 +827,72 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 	// above is independent and will be drained by the wg.Wait() below.
 	if len(monitors) == 0 {
 		wg.Wait()
+		if c.mcpMetrics != nil {
+			for _, metric := range []string{"response_time", "mtta", "anomalies"} {
+				c.mcpMetrics.MonitorsNotRefreshed.WithLabelValues("legacy", metric).Set(0)
+			}
+		}
 		return res, nil
 	}
-	monitorChan := make(chan hyperping.Monitor, len(monitors))
-	for _, m := range monitors {
-		monitorChan <- m
+
+	// With a call budget, a refresh covers as many monitors (3 calls each)
+	// as its share allows, starting where the previous refresh stopped, so
+	// every monitor is refreshed in turn. A rate-limit reply stops the
+	// remaining per-monitor calls (mctx is cancelled).
+	n := len(monitors)
+	k := n
+	if share := c.mcpBudget.CycleShare(c.cacheTTL); share >= 0 {
+		k = min(n, max(0, (share-1)/3))
+	}
+	mctx, stopMonitors := context.WithCancel(ctx)
+	defer stopMonitors()
+	var (
+		rtFresh, mttaFresh, anomFresh, processed, dequeued, deferred atomic.Int64
+	)
+	// classify records a per-monitor call error. It returns false when the
+	// worker must stop (refresh abandoned, or stopped after a rate limit).
+	classify := func(err error, what, uuid string) bool {
+		switch {
+		case ctx.Err() != nil:
+			return false
+		case errors.Is(err, ErrMCPBudgetExhausted):
+			deferred.Add(1)
+			return true
+		case c.mcpBudget != nil && isMcpRateLimited(err):
+			failures.Add(1)
+			stopMonitors()
+			return false
+		case mctx.Err() != nil:
+			deferred.Add(1)
+			return false
+		default:
+			failures.Add(1)
+			c.logger.Debug("failed to fetch "+what, "uuid", uuid, "error", err)
+			return true
+		}
+	}
+	start := c.legacyMcpCursor % n
+	monitorChan := make(chan hyperping.Monitor, k)
+	for i := 0; i < k; i++ {
+		monitorChan <- monitors[(start+i)%n]
 	}
 	close(monitorChan)
+	defer func() {
+		c.legacyMcpCursor = (start + int(processed.Load())) % n
+		if c.mcpMetrics != nil {
+			c.mcpMetrics.MonitorsNotRefreshed.WithLabelValues("legacy", "response_time").Set(float64(n - int(rtFresh.Load())))
+			c.mcpMetrics.MonitorsNotRefreshed.WithLabelValues("legacy", "mtta").Set(float64(n - int(mttaFresh.Load())))
+			c.mcpMetrics.MonitorsNotRefreshed.WithLabelValues("legacy", "anomalies").Set(float64(n - int(anomFresh.Load())))
+			// Calls of monitors still queued when a rate-limit reply
+			// stopped the refresh, plus calls skipped or cut off. Monitors
+			// left out by the budget share are not deferred calls; they
+			// show in monitors_not_refreshed.
+			c.mcpMetrics.CallsDeferredTotal.Add(float64(3*(k-int(dequeued.Load())) + int(deferred.Load())))
+		}
+	}()
 
 	// Limit concurrency to 10 workers (or fewer if fewer monitors).
-	numWorkers := 10
-	if len(monitors) < numWorkers {
-		numWorkers = len(monitors)
-	}
+	numWorkers := min(mcpAnomalyWorkers, k)
 
 	for i := 0; i < numWorkers; i++ {
 		wg.Add(1)
@@ -818,11 +900,22 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 			defer wg.Done()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-mctx.Done():
 					return
 				case m, ok := <-monitorChan:
 					if !ok {
 						return
+					}
+					dequeued.Add(1)
+					// sentAny: at least one of the monitor's calls reached
+					// the server; only then does the rotation move past it.
+					sentAny := false
+					markSent := func(err error) {
+						if sentAny || errors.Is(err, ErrMCPBudgetExhausted) || (err != nil && mctx.Err() != nil) {
+							return
+						}
+						sentAny = true
+						processed.Add(1)
 					}
 					// Double-check client is still available
 					if c.mcp == nil {
@@ -853,18 +946,16 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 					{
 						now := time.Now().UTC()
 						var report *hyperping.MonitorResponseTimeResponse
-						err := c.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+						err := c.callMcp(mctx, func(opCtx context.Context) (callErr error) {
 							report, callErr = c.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
 							return callErr
 						})
+						markSent(err)
 						if err == nil && report != nil {
 							rtVal = report.AvgResponseTime
 							rtOK = true
-						} else if ctx.Err() != nil {
+						} else if err != nil && !classify(err, "response time", uuid) {
 							return
-						} else if err != nil {
-							failures.Add(1)
-							c.logger.Debug("failed to fetch response time", "uuid", uuid, "error", err)
 						}
 					}
 
@@ -878,28 +969,27 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 					{
 						now := time.Now().UTC()
 						var report *hyperping.MonitorMttaResponse
-						err := c.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+						err := c.callMcp(mctx, func(opCtx context.Context) (callErr error) {
 							report, callErr = c.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
 							return callErr
 						})
+						markSent(err)
 						if err == nil && report != nil {
 							mttaVal = report.Mtta
 							mttaOK = true
-						} else if ctx.Err() != nil {
+						} else if err != nil && !classify(err, "mtta", uuid) {
 							return
-						} else if err != nil {
-							failures.Add(1)
-							c.logger.Debug("failed to fetch mtta", "uuid", uuid, "error", err)
 						}
 					}
 
 					// 3. Anomalies
 					{
 						var anomalies []hyperping.MonitorAnomaly
-						err := c.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+						err := c.callMcp(mctx, func(opCtx context.Context) (callErr error) {
 							anomalies, callErr = c.mcp.GetMonitorAnomalies(opCtx, uuid)
 							return callErr
 						})
+						markSent(err)
 						if err == nil {
 							anomCount = len(anomalies)
 							for _, a := range anomalies {
@@ -908,12 +998,19 @@ func (c *Collector) fetchMcpData(ctx context.Context, monitors []hyperping.Monit
 								}
 							}
 							anomOK = true
-						} else if ctx.Err() != nil {
+						} else if !classify(err, "anomalies", uuid) {
 							return
-						} else {
-							failures.Add(1)
-							c.logger.Debug("failed to fetch anomalies", "uuid", uuid, "error", err)
 						}
+					}
+
+					if rtOK {
+						rtFresh.Add(1)
+					}
+					if mttaOK {
+						mttaFresh.Add(1)
+					}
+					if anomOK {
+						anomFresh.Add(1)
 					}
 
 					if !rtOK && !mttaOK && !anomOK {

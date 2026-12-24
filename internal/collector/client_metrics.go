@@ -100,6 +100,15 @@ type MCPMetrics struct {
 	SessionLostTotal    prometheus.Counter
 	CallRateLimited     *prometheus.CounterVec
 	PartialRefreshTotal prometheus.Counter
+	// MonitorsNotRefreshed is, per tier and per-monitor MCP metric, how
+	// many monitors did not get a fresh value in the last refresh (call
+	// budget, a rate-limit stop or an error); they keep their previous
+	// value.
+	MonitorsNotRefreshed *prometheus.GaugeVec
+	// CallsDeferredTotal counts MCP calls a refresh planned but did not
+	// send, because the per-project call budget had no room before the
+	// refresh deadline or the refresh stopped after a rate-limit reply.
+	CallsDeferredTotal prometheus.Counter
 }
 
 // NewMCPMetrics creates and registers the MCP observability counters.
@@ -140,7 +149,21 @@ func NewMCPMetrics(registry *prometheus.Registry, namespace, project string) *MC
 			Help:        "Number of cache refreshes where one or more per-monitor MCP fetches failed and the cached values were retained as graceful degradation. A non-zero rate indicates intermittent MCP-side errors not captured by InitializeTotal/SessionLostTotal/CallRateLimited.",
 			ConstLabels: cl,
 		}),
+		MonitorsNotRefreshed: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace:   namespace,
+			Subsystem:   "mcp",
+			Name:        "monitors_not_refreshed",
+			Help:        "Monitors whose per-monitor MCP value (metric: response_time, mtta, anomalies) was not refreshed in the last refresh of the tier, because of the MCP call budget, a rate-limit reply or an error. They keep their previous value; with a budget, monitors are refreshed in turn.",
+			ConstLabels: cl,
+		}, []string{"tier", "metric"}),
+		CallsDeferredTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace:   namespace,
+			Subsystem:   "mcp",
+			Name:        "calls_deferred_total",
+			Help:        "MCP calls a refresh planned but did not send, because the per-project call budget (--mcp-calls-per-minute, --mcp-calls-per-hour) had no room before the refresh deadline or the refresh stopped after a rate-limit reply.",
+			ConstLabels: cl,
+		}),
 	}
-	registry.MustRegister(m.InitializeTotal, m.SessionLostTotal, m.CallRateLimited, m.PartialRefreshTotal)
+	registry.MustRegister(m.InitializeTotal, m.SessionLostTotal, m.CallRateLimited, m.PartialRefreshTotal, m.MonitorsNotRefreshed, m.CallsDeferredTotal)
 	return m
 }

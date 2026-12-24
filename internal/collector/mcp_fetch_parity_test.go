@@ -48,7 +48,9 @@ func parityOK(_ context.Context, tool string, _ map[string]any) (any, error) {
 	case "list_recent_alerts":
 		return map[string]any{"totalAlerts": 5}, nil
 	case "get_monitor_response_time":
-		return map[string]any{"avgResponseTime": 0.25}, nil
+		// Legacy reads the aggregate (one uuid per call); tiered batches
+		// uuids and reads the per-monitor entry. Both carry 0.25.
+		return map[string]any{"avgResponseTime": 0.25, "monitors": []any{map[string]any{"uuid": parityUUID, "avgResponseTime": 0.25}}}, nil
 	case "get_monitor_mtta":
 		return map[string]any{
 			"mtta":     42.0,

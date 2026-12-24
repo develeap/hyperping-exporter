@@ -275,7 +275,7 @@ func tieredRateLimitedThenOK(failFirst int32, calls *atomic.Int32) *funcMCPTrans
 			if calls.Add(1) <= failFirst {
 				return nil, hyperping.NewRateLimitError(0)
 			}
-			return map[string]any{"avgResponseTime": 0.25}, nil
+			return map[string]any{"avgResponseTime": 0.25, "monitors": []any{map[string]any{"uuid": "mon_1", "avgResponseTime": 0.25}}}, nil
 		}
 		return nil, nil
 	}}

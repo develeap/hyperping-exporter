@@ -898,3 +898,105 @@ func TestParseConfig_PeriodsWithProjectsFileRejected(t *testing.T) {
 	assert.False(t, ok)
 	assert.Contains(t, stderr.String(), "--periods")
 }
+
+func TestParseConfig_MCPCallBudgetDefaults(t *testing.T) {
+	resetFlags(t, []string{"test"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("HYPERPING_MCP_CALLS_PER_MINUTE", "")
+	t.Setenv("HYPERPING_MCP_CALLS_PER_HOUR", "")
+
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	assert.Equal(t, 50, cfg.mcpCallsPerMinute)
+	assert.Equal(t, 450, cfg.mcpCallsPerHour)
+}
+
+func TestParseConfig_MCPCallBudgetFlagBeatsEnv(t *testing.T) {
+	resetFlags(t, []string{"test", "--mcp-calls-per-minute", "30"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+	t.Setenv("HYPERPING_MCP_CALLS_PER_MINUTE", "10")
+	t.Setenv("HYPERPING_MCP_CALLS_PER_HOUR", "200")
+
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	assert.Equal(t, 30, cfg.mcpCallsPerMinute, "flag wins")
+	assert.Equal(t, 200, cfg.mcpCallsPerHour, "env used when the flag is unset")
+}
+
+func TestParseConfig_MCPCallBudgetZeroDisables(t *testing.T) {
+	resetFlags(t, []string{"test", "--mcp-calls-per-minute", "0", "--mcp-calls-per-hour", "0"})
+	t.Setenv("HYPERPING_API_KEY", "testkey")
+
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	assert.Equal(t, 0, cfg.mcpCallsPerMinute)
+	assert.Equal(t, 0, cfg.mcpCallsPerHour)
+}
+
+func TestParseConfig_MCPCallBudgetRejectsBadValues(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  string
+	}{
+		{"negative flag", []string{"test", "--mcp-calls-per-minute", "-1"}, ""},
+		{"non-numeric env", []string{"test"}, "lots"},
+		{"negative env", []string{"test"}, "-5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetFlags(t, tc.args)
+			t.Setenv("HYPERPING_API_KEY", "testkey")
+			t.Setenv("HYPERPING_MCP_CALLS_PER_HOUR", tc.env)
+			var stderr bytes.Buffer
+			_, ok := parseConfigOut(&stderr)
+			assert.False(t, ok)
+			assert.Contains(t, stderr.String(), "mcp-calls-per-")
+		})
+	}
+}
+
+// Per-project MCP call budget: a project entry may override the global
+// --mcp-calls-per-minute / --mcp-calls-per-hour (Hyperping quotas differ per
+// project); absent keys inherit the global values, 0 disables a limit.
+func TestParseConfig_ProjectsFileMCPCallBudgetOverrides(t *testing.T) {
+	dir := t.TempDir()
+	pf := filepath.Join(dir, "projects.yaml")
+	require.NoError(t, os.WriteFile(pf, []byte(`- id: core
+  apiKey: k1
+  mcpCallsPerHour: 550
+- id: infra
+  apiKey: k2
+  mcpCallsPerMinute: 30
+  mcpCallsPerHour: 0
+- id: other
+  apiKey: k3
+`), 0o600))
+	resetFlags(t, []string{"test", "--projects-file", pf, "--mcp-calls-per-hour", "300"})
+	t.Setenv("HYPERPING_API_KEY", "")
+	os.Unsetenv("HYPERPING_API_KEY")
+
+	cfg, ok := parseConfig()
+	require.True(t, ok)
+	got := map[string][2]int{}
+	for _, p := range cfg.projects {
+		perMin, perHour := effectiveMCPCallBudget(p, cfg)
+		got[p.ID] = [2]int{perMin, perHour}
+	}
+	assert.Equal(t, [2]int{50, 550}, got["core"], "hour overridden, minute inherited")
+	assert.Equal(t, [2]int{30, 0}, got["infra"], "both overridden, 0 kept")
+	assert.Equal(t, [2]int{50, 300}, got["other"], "both inherited from the flags")
+}
+
+func TestParseConfig_ProjectsFileMCPCallBudgetRejectsNegative(t *testing.T) {
+	dir := t.TempDir()
+	pf := filepath.Join(dir, "projects.yaml")
+	require.NoError(t, os.WriteFile(pf, []byte("- id: a\n  apiKey: k\n  mcpCallsPerMinute: -1\n"), 0o600))
+	resetFlags(t, []string{"test", "--projects-file", pf})
+	t.Setenv("HYPERPING_API_KEY", "")
+	os.Unsetenv("HYPERPING_API_KEY")
+
+	var stderr bytes.Buffer
+	_, ok := parseConfigOut(&stderr)
+	assert.False(t, ok)
+	assert.Contains(t, stderr.String(), "mcpCallsPerMinute")
+}

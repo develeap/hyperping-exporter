@@ -56,6 +56,13 @@ type tieredRefresher struct {
 	// path via callMcpWithBackoff; zero means the default.
 	mcpBackoffBase time.Duration
 
+	// mcpBudget paces the project's MCP calls (shared with the Collector);
+	// nil means no pacing.
+	mcpBudget *MCPBudget
+	// anomalyCursor rotates which monitors a budget-limited warm refresh
+	// covers first; guarded by warmMu.
+	anomalyCursor int
+
 	// outageFailStreak counts consecutive refreshHot ticks whose ListOutages
 	// failed; guarded by hotMu. See maxOutageRetentionTicks.
 	outageFailStreak int
@@ -223,6 +230,7 @@ func newTieredRefresher(c *Collector, hotTTL, warmTTL, coldTTL time.Duration) *t
 		periods:        c.periods,
 		startedAt:      time.Now(),
 		mcpBackoffBase: c.mcpBackoffBase,
+		mcpBudget:      c.mcpBudget,
 		// Default *Disabled to zero (i.e. all tiers enabled). NewCollector
 		// flips warm/cold *Disabled to true only when the Collector's
 		// WithTierEnable option set the corresponding *Enabled flag to
@@ -532,6 +540,12 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 		mttaByPeriod    = make(map[string]map[string]float64, len(coldPeriods))
 		anyReportOK     bool
 	)
+	// MCP calls run under a deadline when a budget is set, so a paused or
+	// full budget cannot hold the cold refresh (and its REST reports) for
+	// longer than half the cold interval.
+	mcpRun := newMcpCycle(ctx, t.mcpBudget, t.coldTTL)
+	defer mcpRun.stop()
+	prevCold := t.cold.Load()
 
 	for _, period := range coldPeriods {
 		dur, ok := reportDurations[period]
@@ -582,10 +596,21 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 				go func(p string, uuidArg []string) {
 					defer wg.Done()
 					var resp *hyperping.MonitorMttaResponse
-					err := t.callMcp(ctx, func(callCtx context.Context) (callErr error) {
+					err := t.callMcp(mcpRun.ctx, func(callCtx context.Context) (callErr error) {
 						resp, callErr = t.mcp.GetMonitorMtta(callCtx, from, toT, uuidArg...)
 						return callErr
 					})
+					if err != nil && !mcpRun.failed(err) {
+						// Skipped by the budget or cut off by the deadline:
+						// keep the previous window's values.
+						if prevCold != nil && prevCold.mttaByPeriod[p] != nil {
+							mu.Lock()
+							mttaByPeriod[p] = prevCold.mttaByPeriod[p]
+							mu.Unlock()
+						}
+						t.logger.Debug("cold tier mcp mtta deferred by the MCP call budget", "tier", "cold", "period", p, "error", err)
+						return
+					}
 					if err != nil || resp == nil {
 						if err != nil {
 							t.logger.Warn("cold tier mcp mtta failed", "tier", "cold", "period", p, "error", err)
@@ -613,6 +638,9 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 		}
 	}
 	wg.Wait()
+	if t.mcpMetrics != nil {
+		t.mcpMetrics.CallsDeferredTotal.Add(float64(mcpRun.deferred.Load()))
+	}
 
 	// If every report fetch failed we have no fresh report data; leave
 	// the previous snapshot pointer in place so /metrics keeps serving
@@ -665,7 +693,7 @@ func (t *tieredRefresher) refreshCold(ctx context.Context) {
 }
 
 func (t *tieredRefresher) callMcp(ctx context.Context, call func(ctx context.Context) error) error {
-	return callMcpWithBackoff(ctx, t.logger, t.mcpBackoffBase, call)
+	return callMcpWithBackoff(ctx, t.logger, t.mcpBackoffBase, t.mcpBudget, call)
 }
 
 // currentMonitorUUIDs returns the monitor UUIDs from the most recently
@@ -749,32 +777,41 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 		res.totalAlerts = prev.totalAlerts
 	}
 
+	n := len(monitors)
+	run := newMcpCycle(ctx, t.mcpBudget, t.warmTTL)
+	defer run.stop()
+
 	var (
-		mu       sync.Mutex
-		wg       sync.WaitGroup
-		failures atomic.Int64
-		// successes counts MCP calls that returned without error, so the
-		// caller can tell a total outage from a partial one.
-		successes atomic.Int64
+		mu sync.Mutex
+		wg sync.WaitGroup
 	)
+
+	// Planned calls, cheapest coverage first: the global alerts call, then
+	// response time and MTTA as list calls (one per batch of monitors),
+	// then one anomalies call per monitor for as many monitors as the
+	// cycle's budget share leaves room for.
+	batches := chunkMonitorUUIDs(monitors, mcpUUIDBatchSize)
+	anomalyN := n
+	if share := t.mcpBudget.CycleShare(t.warmTTL); share >= 0 {
+		anomalyN = min(n, max(0, share-1-2*len(batches)))
+	}
 
 	// Global alerts fetch.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		var alerts *hyperping.AlertHistory
-		err := t.callMcp(ctx, func(opCtx context.Context) (callErr error) {
+		err := t.callMcp(run.ctx, func(opCtx context.Context) (callErr error) {
 			alerts, callErr = t.mcp.ListRecentAlerts(opCtx)
 			return callErr
 		})
 		if err != nil {
-			if ctx.Err() == nil {
-				failures.Add(1)
+			if run.failed(err) {
+				t.logger.Warn("mcp list_recent_alerts failed", "tier", tier, "error", err)
 			}
-			t.logger.Warn("mcp list_recent_alerts failed", "tier", tier, "error", err)
 			return
 		}
-		successes.Add(1)
+		run.successes.Add(1)
 		if alerts == nil {
 			return
 		}
@@ -783,153 +820,156 @@ func (t *tieredRefresher) fetchMcpDataForTier(ctx context.Context, monitors []hy
 		mu.Unlock()
 	}()
 
-	if len(monitors) == 0 {
-		wg.Wait()
-		res.succeeded = int(successes.Load())
-		if failures.Load() > 0 {
-			res.partial = true
-			if t.mcpMetrics != nil {
-				t.mcpMetrics.PartialRefreshTotal.Inc()
-			}
-		}
-		return res, nil
-	}
-
-	monitorChan := make(chan hyperping.Monitor, len(monitors))
-	for _, m := range monitors {
-		monitorChan <- m
-	}
-	close(monitorChan)
-
-	numWorkers := 10
-	if len(monitors) < numWorkers {
-		numWorkers = len(monitors)
-	}
-	for i := 0; i < numWorkers; i++ {
+	// Response time and MTTA, batched. Each monitor's own entry is used;
+	// a monitor missing from the reply keeps its previous value.
+	var rtStale, mttaStale atomic.Int64
+	if n > 0 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case m, ok := <-monitorChan:
-					if !ok {
-						return
+			now := time.Now().UTC()
+			from := now.Add(-24 * time.Hour)
+			for _, uuids := range batches {
+				var report *hyperping.MonitorResponseTimeResponse
+				err := t.callMcp(run.ctx, func(opCtx context.Context) (callErr error) {
+					report, callErr = t.mcp.GetMonitorResponseTime(opCtx, from, now, uuids...)
+					return callErr
+				})
+				if err != nil {
+					rtStale.Add(int64(len(uuids)))
+					if run.failed(err) {
+						t.logger.Debug("mcp get_monitor_response_time failed", "tier", tier, "monitors", len(uuids), "error", err)
 					}
-					if t.mcp == nil {
-						return
-					}
-					uuid := m.UUID
-
-					// Response time.
-					//
-					// v0.7.0 BREAKING: GetMonitorResponseTime now takes
-					// (ctx, from, to, uuids...). Preserve WARM-tier
-					// behaviour by passing a 24h window per call.
-					{
-						now := time.Now().UTC()
-						var report *hyperping.MonitorResponseTimeResponse
-						err := t.callMcp(ctx, func(opCtx context.Context) (callErr error) {
-							report, callErr = t.mcp.GetMonitorResponseTime(opCtx, now.Add(-24*time.Hour), now, uuid)
-							return callErr
-						})
-						if err == nil {
-							successes.Add(1)
-						}
-						if err == nil && report != nil {
-							mu.Lock()
-							res.responseTime[uuid] = report.AvgResponseTime
-							mu.Unlock()
-						} else if ctx.Err() != nil {
-							return
-						} else if err != nil {
-							failures.Add(1)
-							t.logger.Debug("mcp get_monitor_response_time failed", "tier", tier, "uuid", uuid, "error", err)
-						}
-					}
-
-					// MTTA.
-					//
-					// v0.7.0 BREAKING: GetMonitorMtta now takes
-					// (ctx, from, to, uuids...). Pre-v0.7.0 the old call
-					// shape silently decoded into zero values; the WARM
-					// snapshot has therefore been carrying mtta=0 for every
-					// monitor. This commit restores real values.
-					//
-					// v1.8.2 fix: only record a per-monitor MTTA entry when
-					// the response carries a Monitors slice with a matching
-					// UUID. Reading report.Mtta (the project-wide aggregate)
-					// into the per-UUID map leaks zero-valued series for
-					// projects without acknowledged alerts (Monitors is
-					// empty, aggregate is 0) and would leak the aggregate
-					// itself if it were non-zero. This mirrors the cold-tier
-					// semantic at tiered.go:523-526.
-					{
-						now := time.Now().UTC()
-						var report *hyperping.MonitorMttaResponse
-						err := t.callMcp(ctx, func(opCtx context.Context) (callErr error) {
-							report, callErr = t.mcp.GetMonitorMtta(opCtx, now.Add(-24*time.Hour), now, uuid)
-							return callErr
-						})
-						if err == nil {
-							successes.Add(1)
-						}
-						if err == nil && report != nil && len(report.Monitors) > 0 {
-							// Per-UUID call should return exactly one entry
-							// for the queried uuid; iterate defensively in
-							// case the server returns extras and pick the
-							// matching uuid only.
-							for _, e := range report.Monitors {
-								if e.UUID == uuid {
-									mu.Lock()
-									res.mtta[uuid] = e.Mtta
-									mu.Unlock()
-									break
-								}
+				} else {
+					run.successes.Add(1)
+					if report != nil {
+						want := uuidSet(uuids)
+						mu.Lock()
+						for _, e := range report.Monitors {
+							if _, ok := want[e.UUID]; ok {
+								res.responseTime[e.UUID] = e.AvgResponseTime
 							}
-						} else if ctx.Err() != nil {
-							return
-						} else if err != nil {
-							failures.Add(1)
-							t.logger.Debug("mcp get_monitor_mtta failed", "tier", tier, "uuid", uuid, "error", err)
 						}
+						mu.Unlock()
 					}
+				}
 
-					// Anomalies.
-					{
-						var anomalies []hyperping.MonitorAnomaly
-						err := t.callMcp(ctx, func(opCtx context.Context) (callErr error) {
-							anomalies, callErr = t.mcp.GetMonitorAnomalies(opCtx, uuid)
-							return callErr
-						})
-						if err == nil {
-							successes.Add(1)
-							maxScore := 0.0
-							for _, a := range anomalies {
-								if a.Score > maxScore {
-									maxScore = a.Score
-								}
-							}
-							mu.Lock()
-							res.anomalyCount[uuid] = len(anomalies)
-							res.anomalyScore[uuid] = maxScore
-							mu.Unlock()
-						} else if ctx.Err() != nil {
-							return
-						} else {
-							failures.Add(1)
-							t.logger.Debug("mcp get_monitor_anomalies failed", "tier", tier, "uuid", uuid, "error", err)
+				// MTTA: only monitors with acknowledged alerts get an
+				// entry; the project-wide aggregate is never used per
+				// monitor (v1.8.2 fix, mirrors the cold tier).
+				var mttaReport *hyperping.MonitorMttaResponse
+				err = t.callMcp(run.ctx, func(opCtx context.Context) (callErr error) {
+					mttaReport, callErr = t.mcp.GetMonitorMtta(opCtx, from, now, uuids...)
+					return callErr
+				})
+				if err != nil {
+					mttaStale.Add(int64(len(uuids)))
+					if run.failed(err) {
+						t.logger.Debug("mcp get_monitor_mtta failed", "tier", tier, "monitors", len(uuids), "error", err)
+					}
+					continue
+				}
+				run.successes.Add(1)
+				if mttaReport != nil {
+					want := uuidSet(uuids)
+					mu.Lock()
+					for _, e := range mttaReport.Monitors {
+						if _, ok := want[e.UUID]; ok {
+							res.mtta[e.UUID] = e.Mtta
 						}
 					}
+					mu.Unlock()
 				}
 			}
 		}()
 	}
 	wg.Wait()
 
-	res.succeeded = int(successes.Load())
-	if failures.Load() > 0 {
+	// Anomalies: one call per monitor, starting where the previous cycle
+	// stopped so a budget-limited project refreshes every monitor in turn.
+	var anomalyOK atomic.Int64
+	if anomalyN > 0 {
+		type queued struct {
+			pos  int
+			uuid string
+		}
+		monitorChan := make(chan queued, anomalyN)
+		start := t.anomalyCursor % n
+		for i := 0; i < anomalyN; i++ {
+			monitorChan <- queued{pos: i, uuid: monitors[(start+i)%n].UUID}
+		}
+		close(monitorChan)
+		// sentAt[i]: the call for queue position i reached the server.
+		sentAt := make([]atomic.Bool, anomalyN)
+
+		for i := 0; i < min(mcpAnomalyWorkers, anomalyN); i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for q := range monitorChan {
+					uuid := q.uuid
+					if run.ctx.Err() != nil {
+						// Rate-limit stop, cycle deadline or shutdown.
+						if ctx.Err() == nil {
+							run.deferred.Add(1)
+						}
+						continue
+					}
+					var anomalies []hyperping.MonitorAnomaly
+					err := t.callMcp(run.ctx, func(opCtx context.Context) (callErr error) {
+						anomalies, callErr = t.mcp.GetMonitorAnomalies(opCtx, uuid)
+						return callErr
+					})
+					if err != nil {
+						if run.sent(err) {
+							sentAt[q.pos].Store(true)
+						}
+						if run.failed(err) {
+							t.logger.Debug("mcp get_monitor_anomalies failed", "tier", tier, "uuid", uuid, "error", err)
+						}
+						continue
+					}
+					sentAt[q.pos].Store(true)
+					anomalyOK.Add(1)
+					run.successes.Add(1)
+					maxScore := 0.0
+					for _, a := range anomalies {
+						if a.Score > maxScore {
+							maxScore = a.Score
+						}
+					}
+					mu.Lock()
+					res.anomalyCount[uuid] = len(anomalies)
+					res.anomalyScore[uuid] = maxScore
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		// The next cycle starts at the first queued monitor whose call did
+		// not go out, so no monitor is skipped; a few may be fetched twice.
+		next := anomalyN
+		for i := range sentAt {
+			if !sentAt[i].Load() {
+				next = i
+				break
+			}
+		}
+		t.anomalyCursor = (start + next) % n
+	}
+
+	res.succeeded = int(run.successes.Load())
+	if t.mcpMetrics != nil {
+		t.mcpMetrics.MonitorsNotRefreshed.WithLabelValues(tier, "response_time").Set(float64(rtStale.Load()))
+		t.mcpMetrics.MonitorsNotRefreshed.WithLabelValues(tier, "mtta").Set(float64(mttaStale.Load()))
+		t.mcpMetrics.MonitorsNotRefreshed.WithLabelValues(tier, "anomalies").Set(float64(n - int(anomalyOK.Load())))
+		t.mcpMetrics.CallsDeferredTotal.Add(float64(run.deferred.Load()))
+	}
+	if ok := int(anomalyOK.Load()); ok < n && ctx.Err() == nil {
+		t.logger.Info("mcp anomalies refreshed for part of the monitors; the rest keep their previous value and are refreshed in turn",
+			"tier", tier, "refreshed", ok, "monitors", n, "rate_limited", run.rateLimited.Load())
+	}
+	if run.failures.Load() > 0 {
 		res.partial = true
 		if t.mcpMetrics != nil {
 			t.mcpMetrics.PartialRefreshTotal.Inc()

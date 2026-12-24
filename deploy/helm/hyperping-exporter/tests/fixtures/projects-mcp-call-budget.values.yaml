@@ -1,0 +1,11 @@
+config:
+  projects:
+    - id: core
+      apiKey: k1
+      mcpCallsPerHour: 550
+    - id: infra
+      apiKey: k2
+      mcpCallsPerMinute: 30
+      mcpCallsPerHour: 0
+    - id: other
+      apiKey: k3

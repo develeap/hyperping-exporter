@@ -4,7 +4,57 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP call budget** per project: `--mcp-calls-per-minute` (default 50) and
+  `--mcp-calls-per-hour` (default 450), env `HYPERPING_MCP_CALLS_PER_MINUTE` /
+  `HYPERPING_MCP_CALLS_PER_HOUR`, Helm `config.mcpCallsPerMinute` /
+  `config.mcpCallsPerHour`, and per project with `mcpCallsPerMinute` /
+  `mcpCallsPerHour` on a `projects:` entry (Helm: on each
+  `config.projects` entry; absent keys inherit the flags). Hyperping allows 60 MCP tool calls a minute and
+  600 an hour per project; every MCP call of a project (legacy, warm, cold)
+  is paced inside these limits. MCP calls also count toward the 800/h REST
+  quota; with tiered defaults REST plus MCP stays under it, legacy mode's
+  REST calls alone are about 480/h. `0` disables a limit.
+- `hyperping_mcp_monitors_not_refreshed{tier,metric}` (monitors whose
+  per-monitor MCP value was not refreshed in the last refresh) and
+  `hyperping_mcp_calls_deferred_total` (planned calls skipped for lack of
+  budget before the refresh deadline, or after a rate-limit stop).
+
+### Changed
+
+- Tiered mode fetches response time and MTTA with one list call per 50
+  monitors instead of one call per monitor, reading each monitor's own
+  entry. A monitor missing from the reply keeps its previous value.
+- **Per-monitor anomaly scores on large projects refresh in turn.** Anomalies
+  cost one MCP call per monitor, and the hourly limit allows only so many, so
+  each refresh covers as many monitors as its share of the hourly budget
+  allows and the next refresh continues from there. With the default 5m warm
+  interval a 68-monitor project refreshes each anomaly score about every
+  10–15 minutes; legacy mode (3 calls per monitor, no list calls) takes
+  about an hour, so use tiered mode for large projects. Dashboards show older values, not
+  gaps; watch `hyperping_mcp_monitors_not_refreshed`. A longer `--warm-ttl`
+  or a higher budget refreshes more per cycle.
+- An MCP rate-limit reply is no longer retried within the refresh: the
+  remaining MCP calls of that refresh are skipped and the budget pauses for
+  the server's `retry_after_seconds`; without one, a minute, doubled for
+  each such reply in a row up to 16 minutes. The cold tier's MCP call
+  runs under a deadline of half the cold interval and keeps the previous
+  values when skipped. Without a budget
+  (`0`/`0`) the previous retry with backoff applies.
+- **Behavior change:** `mcp_partial` (log field) and
+  `hyperping_mcp_partial_refresh_total` now count MCP errors only. A refresh
+  that covers only part of the monitors because of the budget is not
+  partial, so dashboards or alerts keyed on these will not fire for it; use
+  `hyperping_mcp_monitors_not_refreshed` to see monitors whose values are
+  older than this refresh.
+
 ### Fixed
+
+- The warm tier no longer bursts about three MCP calls per monitor at once
+  (about 200 for 68 monitors), far over the 60-a-minute limit. Only about
+  60 succeeded per cycle, always for the same monitors, so the response
+  time, anomaly and MTTA series covered only about 40% of monitors.
 
 - `HyperpingMonitorActiveOutage` has `keep_firing_for: 90s`, so when the exporter drops its outage set after repeated ListOutages failures the alert keeps firing until `HyperpingOutageStateUnknown` takes over, instead of sending a false "resolved" and leaving a 1m gap. A real recovery now resolves 90s later. Needs Prometheus 2.42 or later.
 
