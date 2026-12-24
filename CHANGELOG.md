@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-24
+
+### Upgrade notes
+
+- Chart: `config.mcpCallsPerMinute` / `config.mcpCallsPerHour` (and the
+  per-project keys) must be non-negative integers; any other value now
+  fails the render instead of silently meaning "no limit".
+- Chart: in multi-project mode the projected API key files are mode 0440
+  and readable through the pod's `fsGroup` (65532 by default). If you
+  cleared `podSecurityContext.fsGroup`, set it again.
+- `HyperpingMonitorMTTAHigh` now only looks at `period="24h"`.
+- Paused monitors no longer get per-monitor MCP calls.
+
 ### Added
 
 - `HyperpingExporterDown` alert: fires when Prometheus cannot scrape the
