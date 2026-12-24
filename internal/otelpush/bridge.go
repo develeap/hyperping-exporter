@@ -385,8 +385,17 @@ func emitMTTAMetrics(
 	projAttr attribute.KeyValue,
 	mtta metric.Float64ObservableGauge,
 ) {
+	// Only monitors still in the snapshot: the MCP maps keep a deleted
+	// monitor's last value, which must not keep being pushed.
+	current := make(map[string]struct{}, len(snap.Monitors))
+	for _, m := range snap.Monitors {
+		current[m.UUID] = struct{}{}
+	}
 	// 24h MTTA from the warm tier
 	for uuid, val := range snap.MttaIndex {
+		if _, ok := current[uuid]; !ok {
+			continue
+		}
 		o.ObserveFloat64(mtta, val,
 			metric.WithAttributes(
 				attribute.String("uuid", uuid),
@@ -401,6 +410,9 @@ func emitMTTAMetrics(
 			continue // already covered by MttaIndex above
 		}
 		for uuid, val := range byUUID {
+			if _, ok := current[uuid]; !ok {
+				continue
+			}
 			o.ObserveFloat64(mtta, val,
 				metric.WithAttributes(
 					attribute.String("uuid", uuid),
