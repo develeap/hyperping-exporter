@@ -1099,6 +1099,7 @@ func run() int {
 	// log lines, not Prometheus metrics.
 	logEffectiveTierConfig(cfg, logger)
 	logDeadPeriods(cfg, logger)
+	logLegacyRESTQuota(cfg, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -1346,6 +1347,47 @@ func logEffectiveTierConfig(cfg config, logger *slog.Logger) {
 // setupLogger.
 func jsonLoggerTo(w io.Writer) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, nil))
+}
+
+// defaultRESTQuotaPerHour is Hyperping's default per-project REST quota;
+// MCP calls count toward it too. Some projects have a raised quota.
+const defaultRESTQuotaPerHour = 800
+
+// hyperpingMCPCallsPerHour is Hyperping's own hourly MCP limit, used when
+// the exporter's hourly budget is turned off.
+const hyperpingMCPCallsPerHour = 600
+
+// legacyRESTCallsPerRefresh is what one legacy refresh costs in REST calls:
+// monitors, healthchecks, outages, maintenance and incidents, plus one
+// report call per period (more if a list paginates).
+const legacyRESTCallsPerRefresh = 5
+
+// logLegacyRESTQuota warns, per project, when legacy mode's REST calls plus
+// its MCP budget can exceed Hyperping's default REST quota. Legacy mode
+// refreshes everything every --cache-ttl; tiered mode refreshes the slow
+// data less often and is the fix.
+func logLegacyRESTQuota(cfg config, logger *slog.Logger) {
+	if cfg.cacheMode == "tiered" || cfg.cacheTTL <= 0 {
+		return
+	}
+	refreshesPerHour := int(time.Hour / cfg.cacheTTL)
+	for _, p := range cfg.projects {
+		rest := (legacyRESTCallsPerRefresh + max(len(p.Periods), 1)) * refreshesPerHour
+		_, mcp := effectiveMCPCallBudget(p, cfg)
+		if mcp <= 0 || mcp > hyperpingMCPCallsPerHour {
+			mcp = hyperpingMCPCallsPerHour
+		}
+		if rest+mcp <= defaultRESTQuotaPerHour {
+			continue
+		}
+		logger.Warn("legacy cache mode may exceed Hyperping's default REST quota of 800 requests an hour (MCP calls count toward it); use --cache-mode=tiered, raise --cache-ttl, or lower mcpCallsPerHour, unless this project's quota is raised",
+			"project", p.ID,
+			"cache_ttl", cfg.cacheTTL.String(),
+			"rest_calls_per_hour", rest,
+			"mcp_calls_per_hour", mcp,
+			"estimated_total_per_hour", rest+mcp,
+		)
+	}
 }
 
 // logDeadPeriods emits one WARN log line per (project, period) where the

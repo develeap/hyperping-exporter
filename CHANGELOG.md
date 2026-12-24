@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Legacy cache mode logs a startup warning for each project whose estimated
+  REST calls per hour (5 list calls plus one per report period, every
+  `--cache-ttl`) plus its MCP budget exceed Hyperping's default REST quota
+  of 800 an hour, and suggests `--cache-mode=tiered`, a longer
+  `--cache-ttl` or a lower `mcpCallsPerHour`.
+
 ## [1.10.0] - 2026-12-24
 
 ### Added
