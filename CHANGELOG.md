@@ -7,14 +7,19 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **The exporter reads each project's REST quota from Hyperping.** Every
-  response's `ratelimit` header is exported as
+  response's `ratelimit` header (the production form
+  `limit=800, remaining=537, reset=790` and the documented form
+  `"800-in-1hr"; r=640; t=2293`) is exported as
   `hyperping_api_rate_limit_limit`, `hyperping_api_rate_limit_remaining`
   and `hyperping_api_rate_limit_reset_seconds`. The server counts every
   client of the project, so this holds across restarts, rolling updates and
-  replicas.
+  replicas. If the first 10 responses carry no header it understands, the
+  exporter logs one warning with the value it received.
 - **MCP calls yield to REST.** MCP calls count toward the REST quota. Before
   each one, the exporter keeps back what its own REST calls (the up/down
-  data) are projected to need until the quota resets, plus 2% of the limit.
+  data) are projected to need until the quota resets, plus 2% of the limit;
+  for the first 10 minutes after a start it assumes at least 6 REST calls a
+  minute, so a restart late in a quota window cannot let MCP take the rest.
   When there is no room left, MCP calls are skipped until the reset (values
   stay stale, counted in `hyperping_mcp_calls_deferred_total`), with one
   warning when that starts and one line when it ends.
@@ -29,9 +34,8 @@ All notable changes to this project will be documented in this file.
   project, as the tools ask, instead of one per 50 monitors (batches only
   above 1000 monitors). A full warm refresh costs N + 3 calls, leaving 2
   more calls per refresh for anomalies at 68 monitors.
-- The API and MCP HTTP clients use a transport that mirrors the SDK's
-  defaults (connection pool limits, TLS 1.2 floor, AEAD-only cipher
-  suites); the SDK still refuses non-HTTPS targets.
+- The quota is read by wrapping each project's finished SDK transport from
+  the outside, so the SDK's TLS profile and API-key handling stay its own.
 
 ## [1.10.0] - 2026-12-24
 

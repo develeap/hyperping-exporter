@@ -33,9 +33,19 @@ type APIQuota struct {
 	holding   bool
 	onFirst   func(limit int)
 	firstDone bool
+	firstREST time.Time // first own REST request: how much rate history exists
+
+	parsedAny, unparsedWarned bool
+	unparsed                  int
+	lastUnparsed              string
 
 	limitG, remainingG, resetG prometheus.Gauge
 }
+
+// minRESTPerMinute is the REST rate the reserve assumes until restRateWindow
+// of history exists, so a restart late in a quota window cannot let MCP take
+// what REST will need (the hot tier alone makes about 5 calls a minute).
+const minRESTPerMinute = 6
 
 // restRateWindow is how far back the exporter's own REST call rate is
 // measured to project what REST still needs before the quota resets.
@@ -94,51 +104,98 @@ func (t *quotaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	resp, err := t.base.RoundTrip(req)
 	if resp != nil {
-		if limit, rem, reset, ok := parseRateLimitHeader(resp.Header.Get("ratelimit")); ok {
-			t.q.observe(limit, rem, reset)
-		}
+		t.q.noteHeader(resp.Header.Get("ratelimit"))
 	}
 	return resp, err
 }
 
 var reRateLimitPolicy = regexp.MustCompile(`^"(\d+)-in-[^"]*"$`)
 
-// parseRateLimitHeader parses Hyperping's `ratelimit` header value, e.g.
-// `"2000-in-1hr"; r=1992; t=3481`. Anything else returns ok=false.
+// parseRateLimitHeader parses Hyperping's `ratelimit` header value. Two
+// forms are accepted:
+//
+//   - `limit=800, remaining=537, reset=790`: what the production API sends
+//     (observed on /v1/*, /v2/outages and the MCP endpoint).
+//   - `"800-in-1hr"; r=640; t=2293`: the form in Hyperping's docs.
+//
+// Anything else returns ok=false.
 func parseRateLimitHeader(v string) (limit, remaining int, reset time.Duration, ok bool) {
-	parts := strings.Split(v, ";")
-	m := reRateLimitPolicy.FindStringSubmatch(strings.TrimSpace(parts[0]))
-	if m == nil {
-		return 0, 0, 0, false
-	}
-	limit, _ = strconv.Atoi(m[1])
-	haveR, haveT := false, false
-	for _, p := range parts[1:] {
-		k, val, found := strings.Cut(strings.TrimSpace(p), "=")
-		if !found {
+	haveL, haveR, haveT := false, false, false
+	for _, part := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' }) {
+		part = strings.TrimSpace(part)
+		if m := reRateLimitPolicy.FindStringSubmatch(part); m != nil {
+			limit, _ = strconv.Atoi(m[1])
+			haveL = true
 			continue
+		}
+		k, val, found := strings.Cut(part, "=")
+		if !found {
+			return 0, 0, 0, false
 		}
 		n, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil || n < 0 {
 			return 0, 0, 0, false
 		}
-		switch strings.TrimSpace(k) {
-		case "r":
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "limit", "l":
+			limit, haveL = n, true
+		case "remaining", "r":
 			remaining, haveR = n, true
-		case "t":
+		case "reset", "t":
 			reset, haveT = time.Duration(n)*time.Second, true
 		}
 	}
-	if !haveR || !haveT || limit <= 0 {
+	if !haveL || !haveR || !haveT || limit <= 0 {
 		return 0, 0, 0, false
 	}
 	return limit, remaining, reset, true
+}
+
+// unparsedHeaderLimit is how many responses without a parsable `ratelimit`
+// header (and none with one) are seen before saying so, once.
+const unparsedHeaderLimit = 10
+
+// noteHeader records one response's `ratelimit` header value ("" when
+// absent).
+func (q *APIQuota) noteHeader(v string) {
+	if limit, rem, reset, ok := parseRateLimitHeader(v); ok {
+		q.mu.Lock()
+		q.parsedAny = true
+		q.mu.Unlock()
+		q.observe(limit, rem, reset)
+		return
+	}
+	q.mu.Lock()
+	if q.parsedAny || q.unparsedWarned {
+		q.mu.Unlock()
+		return
+	}
+	q.unparsed++
+	if v != "" {
+		q.lastUnparsed = v
+	}
+	warn := q.unparsed >= unparsedHeaderLimit
+	if warn {
+		q.unparsedWarned = true
+	}
+	last, logger := q.lastUnparsed, q.logger
+	q.mu.Unlock()
+	if warn && logger != nil {
+		if last == "" {
+			last = "(absent)"
+		}
+		logger.Warn("Hyperping ratelimit header not understood: the REST quota metrics stay empty and MCP calls do not yield to REST; please report the header value",
+			"responses", unparsedHeaderLimit, "ratelimit", last)
+	}
 }
 
 func (q *APIQuota) recordREST() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	now := q.now()
+	if q.firstREST.IsZero() {
+		q.firstREST = now
+	}
 	q.rest = append(q.rest, now)
 	cut := 0
 	for cut < len(q.rest) && now.Sub(q.rest[cut]) > restRateWindow {
@@ -178,7 +235,11 @@ func (q *APIQuota) restReserveLocked(now time.Time) int {
 		}
 	}
 	untilReset := q.resetAt.Sub(now)
-	projected := int(float64(n) * untilReset.Seconds() / span.Seconds())
+	perSecond := float64(n) / span.Seconds()
+	if q.firstREST.IsZero() || now.Sub(q.firstREST) < restRateWindow {
+		perSecond = max(perSecond, minRESTPerMinute/60.0)
+	}
+	projected := int(perSecond * untilReset.Seconds())
 	return projected + max(5, q.limit/50)
 }
 

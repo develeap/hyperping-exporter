@@ -21,7 +21,9 @@ func TestAPIQuota_ThroughSDKClient(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
-		w.Header().Set("ratelimit", `"2000-in-1hr"; r=1825; t=2315`)
+		// The format the production API sends.
+		w.Header().Set("ratelimit", "limit=2000, remaining=1825, reset=2315")
+		w.Header().Set("ratelimit-policy", "2000;w=3600")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`[]`))
 	}))
@@ -31,8 +33,7 @@ func TestAPIQuota_ThroughSDKClient(t *testing.T) {
 	q := collector.NewAPIQuota(reg, "hyperping", "core")
 	var first int
 	q.OnFirstObservation(func(limit int) { first = limit })
-	c := hyperping.NewClient("sk_test", hyperping.WithBaseURL(srv.URL), hyperping.WithNoCircuitBreaker(),
-		hyperping.WithHTTPClient(&http.Client{Transport: q.Transport(newPooledTransport(), true)}))
+	c := newProjectAPIClient("sk_test", q, hyperping.WithBaseURL(srv.URL), hyperping.WithNoCircuitBreaker())
 	_, err := c.ListMonitors(context.Background())
 	require.NoError(t, err)
 
@@ -52,4 +53,26 @@ func gaugeValue(t *testing.T, reg *prometheus.Registry, name string) float64 {
 	}
 	t.Fatalf("metric %s not found", name)
 	return 0
+}
+
+// The MCP transport is wired the same way: the API key reaches the server
+// and the header reaches the quota.
+func TestAPIQuota_ThroughSDKMCPTransport(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("ratelimit", "limit=800, remaining=537, reset=790")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"t","version":"1"}}}`))
+	}))
+	defer srv.Close()
+
+	reg := prometheus.NewRegistry()
+	q := collector.NewAPIQuota(reg, "hyperping", "infra")
+	tr, err := newProjectMCPTransport("sk_test", srv.URL, q)
+	require.NoError(t, err)
+	_, _ = tr.Initialize(context.Background())
+
+	assert.Equal(t, "Bearer sk_test", gotAuth)
+	assert.Equal(t, 537.0, gaugeValue(t, reg, "hyperping_api_rate_limit_remaining"))
 }

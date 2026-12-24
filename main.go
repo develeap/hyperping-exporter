@@ -9,7 +9,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
@@ -1235,11 +1234,9 @@ func buildCollectors(cfg config, registry *prometheus.Registry, logger *slog.Log
 		quota := collector.NewAPIQuota(registry, cfg.namespace, p.ID).WithLogger(logger.With("project", p.ID))
 		project := p
 		quota.OnFirstObservation(func(limit int) { logLegacyQuota(project, cfg, limit, logger) })
-		apiClient := hyperping.NewClient(p.APIKey, hyperping.WithMaxRetries(2), hyperping.WithMetrics(clientMetrics),
-			hyperping.WithHTTPClient(&http.Client{Timeout: hyperping.DefaultTimeout, Transport: quota.Transport(newPooledTransport(), true)}))
+		apiClient := newProjectAPIClient(p.APIKey, quota, hyperping.WithMaxRetries(2), hyperping.WithMetrics(clientMetrics))
 
-		mcpTransport, err := hyperping.NewMcpTransport(p.APIKey, p.MCPURL,
-			hyperping.WithMCPHTTPClient(&http.Client{Timeout: hyperping.DefaultMCPTimeout, Transport: quota.Transport(newPooledTransport(), false)}))
+		mcpTransport, err := newProjectMCPTransport(p.APIKey, p.MCPURL, quota)
 		if err != nil {
 			return nil, fmt.Errorf("project %q: initialize MCP transport: %w", p.ID, err)
 		}
@@ -1363,29 +1360,39 @@ func jsonLoggerTo(w io.Writer) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, nil))
 }
 
-// newPooledTransport mirrors the SDK's default transport (connection pool
-// limits) and its TLS profile (TLS 1.2 floor, AEAD-only suites): the SDK
-// applies that profile only to a bare *http.Transport, and ours is wrapped
-// for quota observation. The SDK still refuses non-HTTPS targets.
+// newPooledTransport is a plain *http.Transport with the SDK's connection
+// pool limits. Being a bare *http.Transport, the SDK still applies its own
+// TLS profile to it, so no TLS settings are duplicated here.
 func newPooledTransport() *http.Transport {
 	return &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
 		MaxIdleConnsPerHost: 10,
 		MaxConnsPerHost:     20,
 		IdleConnTimeout:     90 * time.Second,
-		ForceAttemptHTTP2:   true,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			CipherSuites: []uint16{
-				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-				tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-				tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-				tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
-			},
-		},
 	}
+}
+
+// newProjectAPIClient builds a project's REST client whose responses feed
+// q. The SDK wraps the given client's transport with its TLS profile and
+// the API key; the quota observer then wraps the finished chain from the
+// outside, so the SDK's transport stays untouched. One http.Client per
+// project: the SDK binds the API key to it.
+func newProjectAPIClient(apiKey string, q *collector.APIQuota, opts ...hyperping.Option) *hyperping.Client {
+	hc := &http.Client{Timeout: hyperping.DefaultTimeout, Transport: newPooledTransport()}
+	c := hyperping.NewClient(apiKey, append(opts, hyperping.WithHTTPClient(hc))...)
+	hc.Transport = q.Transport(hc.Transport, true)
+	return c
+}
+
+// newProjectMCPTransport is the MCP counterpart of newProjectAPIClient.
+func newProjectMCPTransport(apiKey, mcpURL string, q *collector.APIQuota) (*hyperping.McpTransport, error) {
+	hc := &http.Client{Timeout: hyperping.DefaultMCPTimeout, Transport: newPooledTransport()}
+	t, err := hyperping.NewMcpTransport(apiKey, mcpURL, hyperping.WithMCPHTTPClient(hc))
+	if err != nil {
+		return nil, err
+	}
+	hc.Transport = q.Transport(hc.Transport, false)
+	return t, nil
 }
 
 // hyperpingMCPCallsPerHour is Hyperping's own hourly MCP limit, used when

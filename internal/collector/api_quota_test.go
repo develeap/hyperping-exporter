@@ -23,12 +23,19 @@ func TestParseRateLimitHeader(t *testing.T) {
 		`"800-in-1hr"; r=0; t=3590`:     {800, 0, 3590},     // the 429 example
 		`"800-in-1hr";r=640;t=2293`:     {800, 640, 2293},
 		` "800-in-1hr" ; t=10 ; r=5 `:   {800, 5, 10},
+		// What the production API actually sends (observed 2026-12-24 on
+		// /v1/*, /v2/outages and the MCP endpoint).
+		`limit=800, remaining=537, reset=790`:    {800, 537, 790},
+		`limit=2000, remaining=1825, reset=2315`: {2000, 1825, 2315},
+		`limit=800,remaining=0,reset=12`:         {800, 0, 12},
+		`remaining=537, limit=800, reset=790`:    {800, 537, 790},
 	} {
 		limit, rem, reset, ok := parseRateLimitHeader(in)
 		require.True(t, ok, in)
 		assert.Equal(t, want, [3]int{limit, rem, int(reset / time.Second)}, in)
 	}
-	for _, bad := range []string{"", "garbage", `"800-in-1hr"; t=10`, `"x-in-1hr"; r=1; t=1`, `"800-in-1hr"; r=-1; t=1`, `r=1; t=1`} {
+	for _, bad := range []string{"", "garbage", `"800-in-1hr"; t=10`, `"x-in-1hr"; r=1; t=1`, `"800-in-1hr"; r=-1; t=1`, `r=1; t=1`,
+		`limit=800, remaining=537`, `limit=0, remaining=0, reset=1`, `limit=800, remaining=x, reset=1`, `800;w=3600`} {
 		_, _, _, ok := parseRateLimitHeader(bad)
 		assert.False(t, ok, bad)
 	}
@@ -153,3 +160,50 @@ func TestAPIQuota_LogsHoldAndRelease(t *testing.T) {
 }
 
 func jsonTestLogger(w *strings.Builder) *slog.Logger { return slog.New(slog.NewJSONHandler(w, nil)) }
+
+// If no response carries a header the parser understands, say so once
+// (with what was received) instead of silently running without the quota.
+func TestAPIQuota_LogsOnceWhenHeaderUnparsable(t *testing.T) {
+	q, _, _ := newTestQuota(t)
+	var buf strings.Builder
+	q.logger = jsonTestLogger(&buf)
+	for i := 0; i < 3*unparsedHeaderLimit; i++ {
+		q.noteHeader(`something-new; x=1`)
+	}
+	out := buf.String()
+	assert.Equal(t, 1, strings.Count(out, "ratelimit header not understood"), out)
+	assert.Contains(t, out, `something-new; x=1`)
+
+	// A parsable header before the limit: no message.
+	q2, _, _ := newTestQuota(t)
+	var buf2 strings.Builder
+	q2.logger = jsonTestLogger(&buf2)
+	q2.noteHeader("")
+	q2.noteHeader(`limit=800, remaining=537, reset=790`)
+	for i := 0; i < 3*unparsedHeaderLimit; i++ {
+		q2.noteHeader("")
+	}
+	assert.Empty(t, buf2.String())
+}
+
+// Right after a start the exporter has little REST-rate history; until the
+// 10-minute window fills, the reserve assumes at least minRESTPerMinute, so
+// a restart late in a quota window cannot let MCP take what REST needs.
+func TestAPIQuota_ReserveFloorUntilHistoryFills(t *testing.T) {
+	q, _, clk := newTestQuota(t)
+	q.recordREST()
+	q.observe(800, 300, 3000*time.Second)
+	// Floor 6/min over 50 min = 300, plus 16 margin: nothing for MCP.
+	ok, _ := q.takeMCP()
+	assert.False(t, ok, "fresh start: REST floor reserves the rest of the window")
+
+	// After 10 minutes of real history at a low rate, the floor no longer
+	// applies: 11 calls/10min over 3000s = 55 + 16 = 71 reserved.
+	for i := 0; i < 10; i++ {
+		_ = clk.Sleep(context.Background(), time.Minute)
+		q.recordREST()
+	}
+	q.observe(800, 300, 3000*time.Second)
+	ok, _ = q.takeMCP()
+	assert.True(t, ok)
+}
