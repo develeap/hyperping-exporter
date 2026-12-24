@@ -126,6 +126,26 @@ type projectConfig struct {
 	// cache: block) emits no series for that period; this is the same
 	// "tier-disabled" semantic introduced in chart 1.7.0.
 	Periods []string `yaml:"periods"`
+
+	// MCPCallsPerMinute / MCPCallsPerHour optionally override the global
+	// --mcp-calls-per-minute / --mcp-calls-per-hour for this project
+	// (Hyperping quotas differ per project). Pointers: absent inherits
+	// the global value, 0 disables that limit.
+	MCPCallsPerMinute *int `yaml:"mcpCallsPerMinute"`
+	MCPCallsPerHour   *int `yaml:"mcpCallsPerHour"`
+}
+
+// effectiveMCPCallBudget returns the MCP call limits for project p: its own
+// override when set, otherwise the global flag values.
+func effectiveMCPCallBudget(p projectConfig, cfg config) (perMinute, perHour int) {
+	perMinute, perHour = cfg.mcpCallsPerMinute, cfg.mcpCallsPerHour
+	if p.MCPCallsPerMinute != nil {
+		perMinute = *p.MCPCallsPerMinute
+	}
+	if p.MCPCallsPerHour != nil {
+		perHour = *p.MCPCallsPerHour
+	}
+	return perMinute, perHour
 }
 
 // projectCacheOverride is one optional `cache:` block on a project entry.
@@ -638,6 +658,14 @@ func loadProjectsFile(path, globalMCPURL, globalExcludeNamePattern string, globa
 			return nil, fmt.Errorf("--projects-file: project %q %w", p.ID, err)
 		}
 		p.Periods = periods
+		for _, lim := range []struct {
+			key string
+			val *int
+		}{{"mcpCallsPerMinute", p.MCPCallsPerMinute}, {"mcpCallsPerHour", p.MCPCallsPerHour}} {
+			if lim.val != nil && *lim.val < 0 {
+				return nil, fmt.Errorf("--projects-file: project %q invalid %s %d: must be >= 0 (0 disables the limit)", p.ID, lim.key, *lim.val)
+			}
+		}
 	}
 	// Per-project cache override validation is consolidated into a single
 	// pass over the parsed list so an operator with multiple typos gets
@@ -1251,7 +1279,7 @@ func buildCollectors(cfg config, registry *prometheus.Registry, logger *slog.Log
 			collector.WithPeriods(q.project.Periods),
 			// One budget per project: Hyperping counts MCP calls per
 			// project, across every tier.
-			collector.WithMCPBudget(collector.NewMCPBudget(cfg.mcpCallsPerMinute, cfg.mcpCallsPerHour)),
+			collector.WithMCPBudget(collector.NewMCPBudget(effectiveMCPCallBudget(q.project, cfg))),
 		}
 		if cfg.cacheMode == "tiered" {
 			hot, warm, cold := effectiveTierTTLs(q.project, cfg)
@@ -1287,6 +1315,7 @@ func logEffectiveTierConfig(cfg config, logger *slog.Logger) {
 	for _, p := range cfg.projects {
 		hot, warm, cold := effectiveTierTTLs(p, cfg)
 		hotE, warmE, coldE := effectiveTierEnabled(p)
+		perMin, perHour := effectiveMCPCallBudget(p, cfg)
 		// v1.8.0: surface the per-project periods slice + the
 		// period->tier mapping so operators can read the effective
 		// multi-period configuration without grepping the binary.
@@ -1304,6 +1333,8 @@ func logEffectiveTierConfig(cfg config, logger *slog.Logger) {
 			"cold_enabled", coldE,
 			"periods", p.Periods,
 			"period_tier_mapping", periodMap,
+			"mcp_calls_per_minute", perMin,
+			"mcp_calls_per_hour", perHour,
 		)
 	}
 }

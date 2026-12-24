@@ -128,6 +128,8 @@ config:
   # quota too). The hourly budget decides how many per-monitor MCP values
   # (anomalies above all) each refresh can update; the rest keep their
   # previous value and are refreshed in turn. 0 disables a limit.
+  # Each config.projects entry may set its own mcpCallsPerMinute /
+  # mcpCallsPerHour (for example a project with a higher Hyperping quota).
   mcpCallsPerMinute: null
   mcpCallsPerHour: null
   # Optional: custom Hyperping MCP server URL. The binary validates the scheme

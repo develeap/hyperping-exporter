@@ -439,6 +439,17 @@ keeps a pre-1.8 values.yaml byte-identical on the wire.
     - {{ $period | quote }}
   {{- end }}
 {{- end }}
+{{- /*
+Per-project MCP call budget: overrides --mcp-calls-per-minute/-hour for
+this project. Rendered only when set (0 included, it disables a limit);
+absent keys inherit the global flags.
+*/}}
+{{- if and (hasKey $p "mcpCallsPerMinute") (not (kindIs "invalid" $p.mcpCallsPerMinute)) }}
+  mcpCallsPerMinute: {{ int $p.mcpCallsPerMinute }}
+{{- end }}
+{{- if and (hasKey $p "mcpCallsPerHour") (not (kindIs "invalid" $p.mcpCallsPerHour)) }}
+  mcpCallsPerHour: {{ int $p.mcpCallsPerHour }}
+{{- end }}
 {{ end -}}
 {{- end -}}
 

@@ -1332,6 +1332,19 @@ def main() -> int:
         "config.periods",
     )
 
+    # MB2 — per-project MCP call budget keys are rendered into projects.yaml
+    # for the project that sets them (0 included); absent keys stay absent so
+    # the project inherits the global flags.
+    rendered = helm_template("projects-mcp-call-budget.values.yaml")
+    parsed = yaml.safe_load(_extract_projects_yaml(rendered) or "[]")
+    by_id = {p["id"]: p for p in parsed}
+    assert_eq((by_id["core"].get("mcpCallsPerMinute"), by_id["core"].get("mcpCallsPerHour")),
+              (None, 550), "MB2: core renders only mcpCallsPerHour")
+    assert_eq((by_id["infra"].get("mcpCallsPerMinute"), by_id["infra"].get("mcpCallsPerHour")),
+              (30, 0), "MB2: infra renders both, 0 kept")
+    assert_eq([k for k in by_id["other"] if k.startswith("mcpCalls")], [],
+              "MB2: a project without overrides carries no mcpCalls* keys")
+
     # MB1 — the MCP call budget renders both flags; 0 is kept (it disables
     # a limit), so a falsy value must not be dropped.
     rendered = helm_template("mcp-call-budget.values.yaml")

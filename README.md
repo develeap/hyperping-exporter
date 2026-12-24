@@ -146,7 +146,7 @@ All flags can also be set via environment variables.
 | `--mcp-calls-per-minute` | `HYPERPING_MCP_CALLS_PER_MINUTE` | `50` | Most MCP tool calls per project in any minute (Hyperping allows 60). `0` disables the limit. Helm: `config.mcpCallsPerMinute`. |
 | `--mcp-calls-per-hour` | `HYPERPING_MCP_CALLS_PER_HOUR` | `450` | Most MCP tool calls per project in any hour (Hyperping allows 600). Decides how many per-monitor MCP values each refresh can update; see [MCP call budget](#mcp-call-budget). `0` disables the limit. Helm: `config.mcpCallsPerHour`. |
 | `--periods` | `HYPERPING_PERIODS` | `24h,7d,30d` | Single-key mode only. Comma-separated SLA report windows (`24h`, `7d`, `30d`, `90d`, `365d`). `hyperping_tenant_health_score` requires `30d`; narrowing the list drops the series that depend on the removed windows. Rejected together with `--projects-file` (set `periods` per project there). Helm: `config.periods`. |
-| `--projects-file` | `HYPERPING_PROJECTS_FILE` | *(none)* | Path to a YAML list of `{id, apiKey\|apiKeyFile, mcpUrl?, excludeNamePattern?}` entries. Mutually exclusive with `--api-key` / `--api-key-file` / `HYPERPING_API_KEY`. Enables multi-project mode: every metric series carries a `project` constLabel set to the entry's `id`. See the [Multi-project deployments](#multi-project-deployments) section. |
+| `--projects-file` | `HYPERPING_PROJECTS_FILE` | *(none)* | Path to a YAML list of `{id, apiKey\|apiKeyFile, mcpUrl?, excludeNamePattern?, mcpCallsPerMinute?, mcpCallsPerHour?}` entries. Mutually exclusive with `--api-key` / `--api-key-file` / `HYPERPING_API_KEY`. Enables multi-project mode: every metric series carries a `project` constLabel set to the entry's `id`. See the [Multi-project deployments](#multi-project-deployments) section. |
 | `--web.config.file` | `(flag only)` | *(none)* | Path to web config file for TLS / basic auth. See [exporter-toolkit web-configuration](https://github.com/prometheus/exporter-toolkit/blob/master/docs/web-configuration.md). |
 | `--disable-metrics-endpoint` | `HYPERPING_DISABLE_METRICS_ENDPOINT` | `false` | Skip the HTTP server entirely (push-only mode). Requires `--otlp-endpoint`. Suppresses `/metrics`, `/healthz`, `/readyz`. The chart also suppresses ports, probes, and Service. See the push-only mode section above for probe strategy guidance. Push-only mode exports the monitor, SLA, report and tenant metrics plus the API-client and MCP internal metrics, `build_info`, `project_ready` and `exporter_tier_disabled`, with the same names and labels as `/metrics`. `process_*` and `go_*` runtime metrics are intentionally not exported. |
 
@@ -171,6 +171,17 @@ Hyperping allows **60 MCP tool calls a minute and 600 an hour per project**, and
 - Monitors not refreshed keep their previous value: dashboards show older values, not gaps. `hyperping_mcp_monitors_not_refreshed{tier,metric}` shows how many monitors missed the last refresh, and `hyperping_mcp_calls_deferred_total` counts planned calls that were skipped (no budget left before the refresh deadline, or the refresh stopped after a rate-limit reply).
 - A rate-limit reply is not retried: the refresh stops its remaining MCP calls and the budget pauses for the server's `retry_after_seconds` (or a minute).
 - A longer warm interval (`--warm-ttl`) or a higher budget refreshes more monitors per cycle. `0` disables a limit (not recommended).
+- The budget is a ceiling, not a target: a refresh only makes the calls it needs. A full warm refresh of N monitors costs N + 1 + 2 × ⌈N/50⌉ calls.
+- Hyperping quotas differ per project (the REST quota is 800/h by default and can be raised). Each `projects:` entry can set its own `mcpCallsPerMinute` / `mcpCallsPerHour`; absent keys inherit the flags. Check a project's quota in the `ratelimit` response header (for example `"800-in-1hr"; r=640; t=2293`). The hot tier is the largest REST consumer (5 or more list calls per `--hot-ttl`), so raising `--hot-ttl` frees the most REST quota.
+
+```yaml
+- id: proj_core          # 2000/h REST quota
+  apiKeyFile: /etc/hyperping/api-key-proj_core
+  mcpCallsPerHour: 550
+- id: proj_infra         # default 800/h REST quota: keep the global 450 or lower
+  apiKeyFile: /etc/hyperping/api-key-proj_infra
+  mcpCallsPerHour: 300
+```
 
 ### Multi-project deployments
 
@@ -201,7 +212,9 @@ tenant regex) and are globally unique within the file. Each entry sets
 exactly one of `apiKey` (inline; dev only) or `apiKeyFile` (path to a
 file containing the API key); the per-project `mcpUrl` and
 `excludeNamePattern` fall back to the corresponding global flags when
-empty.
+empty, and the optional `mcpCallsPerMinute` / `mcpCallsPerHour` override
+`--mcp-calls-per-minute` / `--mcp-calls-per-hour` for that project (see
+[MCP call budget](#mcp-call-budget)).
 
 The Helm chart's `config.projects` values knob renders the projects
 file and the projected Secret volume that surfaces each project's API

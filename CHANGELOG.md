@@ -9,7 +9,9 @@ All notable changes to this project will be documented in this file.
 - **MCP call budget** per project: `--mcp-calls-per-minute` (default 50) and
   `--mcp-calls-per-hour` (default 450), env `HYPERPING_MCP_CALLS_PER_MINUTE` /
   `HYPERPING_MCP_CALLS_PER_HOUR`, Helm `config.mcpCallsPerMinute` /
-  `config.mcpCallsPerHour`. Hyperping allows 60 MCP tool calls a minute and
+  `config.mcpCallsPerHour`, and per project with `mcpCallsPerMinute` /
+  `mcpCallsPerHour` on a `projects:` entry (Helm: on each
+  `config.projects` entry; absent keys inherit the flags). Hyperping allows 60 MCP tool calls a minute and
   600 an hour per project; every MCP call of a project (legacy, warm, cold)
   is paced inside these limits. MCP calls also count toward the 800/h REST
   quota; with tiered defaults REST plus MCP stays under it, legacy mode's
