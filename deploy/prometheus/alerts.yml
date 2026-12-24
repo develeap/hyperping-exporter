@@ -23,6 +23,11 @@ groups:
           hyperping_monitor_outage_active == 1
           unless on(uuid) hyperping_monitor_in_maintenance == 1
         for: 1m
+        # Keeps firing 90s after outage_active drops to 0. When the exporter
+        # drops its outage set (repeated ListOutages failures) this bridges the
+        # 1m until HyperpingOutageStateUnknown fires, so no false "resolved" is
+        # sent in between. Cost: a real recovery resolves 90s later.
+        keep_firing_for: 90s
         labels:
           severity: critical
         annotations:
@@ -268,8 +273,8 @@ groups:
       # hyperping_monitor_outage_active falls to 0 and HyperpingMonitorActiveOutage
       # resolves although the outage may still be ongoing. The name deliberately
       # matches none of the inhibit regexes at the bottom of this file, so
-      # HyperpingExporterScrapeFailure never suppresses it. A bounded gap of up to
-      # 1m between the reset and this alert firing remains.
+      # HyperpingExporterScrapeFailure never suppresses it. The 1m before it fires
+      # is covered by keep_firing_for on HyperpingMonitorActiveOutage.
       - alert: HyperpingOutageStateUnknown
         expr: hyperping_scrape_success == 0
         for: 1m

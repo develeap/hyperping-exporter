@@ -460,6 +460,52 @@ tests:
                 to 0, so resolved outage alerts do NOT mean recovery. Check the Hyperping
                 outages endpoint and the exporter logs ("hot tier list outages keeps failing").
 
+  - name: ActiveOutage keeps firing until OutageStateUnknown takes over (no gap)
+    # The exporter drops its outage set after repeated ListOutages failures:
+    # outage_active falls to 0 and scrape_success to 0 on the same scrape (5m).
+    # OutageStateUnknown needs 1m to fire, so ActiveOutage must still be firing
+    # at 6m (keep_firing_for) instead of sending a false "resolved".
+    interval: 30s
+    input_series:
+      - series: 'hyperping_monitor_outage_active{uuid="m1",name="api"}'
+        values: '1x9 0x10'
+      - series: 'hyperping_monitor_in_maintenance{uuid="m1"}'
+        values: '0x20'
+      - series: 'hyperping_scrape_success{instance="e1"}'
+        values: '1x9 0x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: HyperpingMonitorActiveOutage
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingMonitorActiveOutage
+              severity: critical
+              uuid: m1
+              name: api
+            exp_annotations:
+              summary: "Active outage on api"
+              description: >-
+                Monitor api (m1) has had an active unresolved outage
+                for at least 1 minute. Check hyperping_monitor_active_outage_status_code for the
+                HTTP status code.
+      - eval_time: 6m
+        alertname: HyperpingOutageStateUnknown
+        exp_alerts:
+          - exp_labels:
+              alertname: HyperpingOutageStateUnknown
+              severity: critical
+              instance: e1
+            exp_annotations:
+              summary: "Hyperping outage state is unknown"
+              description: >-
+                hyperping_scrape_success has been 0 for 1+ minute. When it follows repeated
+                ListOutages failures the exporter has reset hyperping_monitor_outage_active
+                to 0, so resolved outage alerts do NOT mean recovery. Check the Hyperping
+                outages endpoint and the exporter logs ("hot tier list outages keeps failing").
+      - eval_time: 7m
+        alertname: HyperpingMonitorActiveOutage
+        exp_alerts: []
+
   - name: OutageStateUnknown does not fire for sub-minute flaps
     interval: 30s
     input_series:
