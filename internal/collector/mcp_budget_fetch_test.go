@@ -111,8 +111,8 @@ func notRefreshed(m *MCPMetrics, tier, metric string) float64 {
 	return testutil.ToFloat64(m.MonitorsNotRefreshed.WithLabelValues(tier, metric))
 }
 
-// Response time and MTTA are fetched with one list call per batch instead of
-// one call per monitor, and each monitor's own entry is used, not the
+// Response time and MTTA are fetched with one list call for the project
+// (batches only above mcpUUIDBatchSize) instead of one call per monitor, and each monitor's own entry is used, not the
 // aggregate.
 func TestWarmMCP_BatchesResponseTimeAndMtta(t *testing.T) {
 	rec := newRecordingMCP()
@@ -122,10 +122,9 @@ func TestWarmMCP_BatchesResponseTimeAndMtta(t *testing.T) {
 	res, err := tr.fetchMcpDataForTier(context.Background(), mons, "warm")
 	require.NoError(t, err)
 
-	assert.Equal(t, 2, rec.count("get_monitor_response_time"), "68 monitors in batches of 50")
-	assert.Equal(t, 2, rec.count("get_monitor_mtta"))
-	assert.Len(t, rec.uuidsArg["get_monitor_response_time"][0], 50)
-	assert.Len(t, rec.uuidsArg["get_monitor_response_time"][1], 18)
+	assert.Equal(t, 1, rec.count("get_monitor_response_time"), "the whole project in one call, as the tool asks")
+	assert.Equal(t, 1, rec.count("get_monitor_mtta"))
+	assert.Len(t, rec.uuidsArg["get_monitor_response_time"][0], 68)
 	assert.Equal(t, 68, rec.count("get_monitor_anomalies"), "no budget: every monitor")
 	require.Len(t, res.responseTime, 68)
 	assert.InDelta(t, 0.5, res.responseTime["mon_067"], 1e-9, "per-monitor entry, not the 9.9 aggregate")
@@ -324,7 +323,7 @@ func TestWarmMCP_ReportedScenarioStaysUnderHyperpingLimits(t *testing.T) {
 	assert.Zero(t, rejected, "no call over Hyperping's limits")
 	assert.LessOrEqual(t, len(stamps), 450)
 	assert.Equal(t, 0.0, notRefreshed(m, "warm", "response_time"))
-	assert.Equal(t, 40.0, notRefreshed(m, "warm", "anomalies"), "28 of 68 refreshed per cycle")
+	assert.Equal(t, 38.0, notRefreshed(m, "warm", "anomalies"), "30 of 68 refreshed per cycle")
 }
 
 // Review fixes.

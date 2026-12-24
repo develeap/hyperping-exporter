@@ -10,53 +10,46 @@ import (
 
 func intp(v int) *int { return &v }
 
-// Legacy mode refreshes everything every --cache-ttl: 5 REST list calls plus
-// one report call per period, on top of the MCP calls (which also count
-// toward Hyperping's REST quota, 800/h by default). Warn at startup when a
-// project's estimate can exceed that default quota.
-func TestLogLegacyRESTQuota(t *testing.T) {
-	cfg := config{
-		cacheMode:         "legacy",
-		cacheTTL:          60 * time.Second,
-		mcpCallsPerMinute: 50,
-		mcpCallsPerHour:   450,
-		projects: []projectConfig{
-			// (5+3)*60 = 480 REST + 450 MCP = 930 > 800: warn.
-			{ID: "big", Periods: []string{"24h", "7d", "30d"}},
-			// (5+1)*60 = 360 REST + 300 MCP = 660: no warning.
-			{ID: "small", Periods: []string{"24h"}, MCPCallsPerHour: intp(300)},
-			// Hourly limit off: Hyperping's own 600 applies, 360+600 > 800.
-			{ID: "unlimited", Periods: []string{"24h"}, MCPCallsPerHour: intp(0)},
-		},
-	}
-	var buf strings.Builder
-	logLegacyRESTQuota(cfg, jsonLoggerTo(&buf))
-	out := strings.TrimSpace(buf.String())
-	lines := strings.Split(out, "\n")
-	if out == "" {
-		lines = nil
-	}
-	assert.Len(t, lines, 2, "got %q", out)
-	assert.Contains(t, out, `"project":"big"`)
-	assert.Contains(t, out, `"project":"unlimited"`)
-	assert.NotContains(t, out, `"project":"small"`)
-	for _, l := range lines {
-		assert.Contains(t, l, `"level":"WARN"`)
-		assert.Contains(t, l, "cache-mode=tiered")
-	}
-	assert.Contains(t, lines[0], `"rest_calls_per_hour":480`)
-	assert.Contains(t, lines[0], `"mcp_calls_per_hour":450`)
+func legacyCfg() config {
+	return config{cacheMode: "legacy", cacheTTL: 60 * time.Second, mcpCallsPerMinute: 50, mcpCallsPerHour: 450}
 }
 
-func TestLogLegacyRESTQuota_QuietWhenNotAtRisk(t *testing.T) {
-	for name, cfg := range map[string]config{
-		"tiered mode": {cacheMode: "tiered", cacheTTL: 60 * time.Second, mcpCallsPerHour: 450,
-			projects: []projectConfig{{ID: "a", Periods: []string{"24h", "7d", "30d"}}}},
-		"longer cache-ttl": {cacheMode: "legacy", cacheTTL: 5 * time.Minute, mcpCallsPerHour: 450,
-			projects: []projectConfig{{ID: "a", Periods: []string{"24h", "7d", "30d"}}}},
-	} {
+// Legacy mode refreshes everything every --cache-ttl: 5 REST list calls plus
+// one report call per period, and MCP calls count toward the same quota.
+// The warning compares that with the project's real quota, read from the
+// first response's `ratelimit` header, so a raised quota gives no warning.
+func TestLogLegacyQuota(t *testing.T) {
+	big := projectConfig{ID: "big", Periods: []string{"24h", "7d", "30d"}}
+	cases := []struct {
+		name  string
+		p     projectConfig
+		cfg   config
+		limit int
+		want  string // "" = no output
+	}{
+		// (5+3)*60 = 480 REST + 450 MCP = 930 > 800: MCP will be held back.
+		{"default quota", big, legacyCfg(), 800, "MCP calls will be held back"},
+		// Same project on a 2000/h quota: fine.
+		{"raised quota", big, legacyCfg(), 2000, ""},
+		// 360 REST + 300 MCP = 660 <= 800.
+		{"fits", projectConfig{ID: "s", Periods: []string{"24h"}, MCPCallsPerHour: intp(300)}, legacyCfg(), 800, ""},
+		// Hourly limit off: Hyperping's own 600 applies, 360+600 > 800.
+		{"unlimited mcp", projectConfig{ID: "u", Periods: []string{"24h"}, MCPCallsPerHour: intp(0)}, legacyCfg(), 800, "MCP calls will be held back"},
+		// 10s cache-ttl: (5+3)*360 = 2880 REST alone > 2000.
+		{"rest alone over", big, func() config { c := legacyCfg(); c.cacheTTL = 10 * time.Second; return c }(), 2000, "REST calls alone exceed"},
+		{"tiered mode", big, func() config { c := legacyCfg(); c.cacheMode = "tiered"; return c }(), 800, ""},
+	}
+	for _, tc := range cases {
 		var buf strings.Builder
-		logLegacyRESTQuota(cfg, jsonLoggerTo(&buf))
-		assert.Empty(t, buf.String(), name)
+		logLegacyQuota(tc.p, tc.cfg, tc.limit, jsonLoggerTo(&buf))
+		out := buf.String()
+		if tc.want == "" {
+			assert.Empty(t, out, tc.name)
+			continue
+		}
+		assert.Contains(t, out, tc.want, tc.name)
+		assert.Contains(t, out, `"level":"WARN"`, tc.name)
+		assert.Contains(t, out, `"project":"`+tc.p.ID+`"`, tc.name)
+		assert.Contains(t, out, "cache-mode=tiered", tc.name)
 	}
 }

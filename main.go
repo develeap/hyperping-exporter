@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"io"
@@ -1099,7 +1100,6 @@ func run() int {
 	// log lines, not Prometheus metrics.
 	logEffectiveTierConfig(cfg, logger)
 	logDeadPeriods(cfg, logger)
-	logLegacyRESTQuota(cfg, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -1221,15 +1221,25 @@ func buildCollectors(cfg config, registry *prometheus.Registry, logger *slog.Log
 		excludeRx *regexp.Regexp
 		client    *hyperping.Client
 		mcpMx     *collector.MCPMetrics
+		quota     *collector.APIQuota
 	}
 	out := make([]*collector.Collector, 0, len(cfg.projects))
 	queue := make([]pending, 0, len(cfg.projects))
 	for _, p := range cfg.projects {
 		clientMetrics := collector.NewClientMetrics(registry, cfg.namespace, p.ID)
 		mcpMetrics := collector.NewMCPMetrics(registry, cfg.namespace, p.ID)
-		apiClient := hyperping.NewClient(p.APIKey, hyperping.WithMaxRetries(2), hyperping.WithMetrics(clientMetrics))
+		// The project's REST quota as the server reports it; both clients
+		// feed it from the `ratelimit` response header. Each project gets
+		// its own http.Client: the SDK wraps the client's transport with
+		// the project's API key, so a shared client would mix keys.
+		quota := collector.NewAPIQuota(registry, cfg.namespace, p.ID).WithLogger(logger.With("project", p.ID))
+		project := p
+		quota.OnFirstObservation(func(limit int) { logLegacyQuota(project, cfg, limit, logger) })
+		apiClient := hyperping.NewClient(p.APIKey, hyperping.WithMaxRetries(2), hyperping.WithMetrics(clientMetrics),
+			hyperping.WithHTTPClient(&http.Client{Timeout: hyperping.DefaultTimeout, Transport: quota.Transport(newPooledTransport(), true)}))
 
-		mcpTransport, err := hyperping.NewMcpTransport(p.APIKey, p.MCPURL)
+		mcpTransport, err := hyperping.NewMcpTransport(p.APIKey, p.MCPURL,
+			hyperping.WithMCPHTTPClient(&http.Client{Timeout: hyperping.DefaultMCPTimeout, Transport: quota.Transport(newPooledTransport(), false)}))
 		if err != nil {
 			return nil, fmt.Errorf("project %q: initialize MCP transport: %w", p.ID, err)
 		}
@@ -1245,6 +1255,7 @@ func buildCollectors(cfg config, registry *prometheus.Registry, logger *slog.Log
 			excludeRx: p.ExcludeRx,
 			client:    apiClient,
 			mcpMx:     mcpMetrics,
+			quota:     quota,
 		})
 	}
 
@@ -1280,7 +1291,10 @@ func buildCollectors(cfg config, registry *prometheus.Registry, logger *slog.Log
 			collector.WithPeriods(q.project.Periods),
 			// One budget per project: Hyperping counts MCP calls per
 			// project, across every tier.
-			collector.WithMCPBudget(collector.NewMCPBudget(effectiveMCPCallBudget(q.project, cfg))),
+			// The budget also yields to the REST quota (MCP calls count
+			// toward it), read from the server: restarts and replicas
+			// included.
+			collector.WithMCPBudget(collector.NewMCPBudget(effectiveMCPCallBudget(q.project, cfg)).WithQuota(q.quota)),
 		}
 		if cfg.cacheMode == "tiered" {
 			hot, warm, cold := effectiveTierTTLs(q.project, cfg)
@@ -1349,44 +1363,64 @@ func jsonLoggerTo(w io.Writer) *slog.Logger {
 	return slog.New(slog.NewJSONHandler(w, nil))
 }
 
-// defaultRESTQuotaPerHour is Hyperping's default per-project REST quota;
-// MCP calls count toward it too. Some projects have a raised quota.
-const defaultRESTQuotaPerHour = 800
+// newPooledTransport mirrors the SDK's default transport (connection pool
+// limits) and its TLS profile (TLS 1.2 floor, AEAD-only suites): the SDK
+// applies that profile only to a bare *http.Transport, and ours is wrapped
+// for quota observation. The SDK still refuses non-HTTPS targets.
+func newPooledTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		MaxIdleConnsPerHost: 10,
+		MaxConnsPerHost:     20,
+		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:   true,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			CipherSuites: []uint16{
+				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+				tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+				tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+			},
+		},
+	}
+}
 
 // hyperpingMCPCallsPerHour is Hyperping's own hourly MCP limit, used when
 // the exporter's hourly budget is turned off.
 const hyperpingMCPCallsPerHour = 600
 
-// legacyRESTCallsPerRefresh is what one legacy refresh costs in REST calls:
-// monitors, healthchecks, outages, maintenance and incidents, plus one
-// report call per period (more if a list paginates).
+// legacyRESTCallsPerRefresh is what one legacy refresh costs in REST calls
+// besides the report periods: monitors, healthchecks, outages, maintenance
+// and incidents (more if a list paginates).
 const legacyRESTCallsPerRefresh = 5
 
-// logLegacyRESTQuota warns, per project, when legacy mode's REST calls plus
-// its MCP budget can exceed Hyperping's default REST quota. Legacy mode
-// refreshes everything every --cache-ttl; tiered mode refreshes the slow
-// data less often and is the fix.
-func logLegacyRESTQuota(cfg config, logger *slog.Logger) {
-	if cfg.cacheMode == "tiered" || cfg.cacheTTL <= 0 {
+// logLegacyQuota compares legacy mode's projected hourly calls for project
+// p with the project's real REST quota (limit, from the first `ratelimit`
+// header) and warns when they don't fit. MCP calls count toward the quota;
+// the MCP budget then holds them back so the REST calls (the up/down data)
+// keep working, which slows per-monitor MCP data. Tiered mode refreshes the
+// slow data less often and is the fix.
+func logLegacyQuota(p projectConfig, cfg config, limit int, logger *slog.Logger) {
+	if cfg.cacheMode == "tiered" || cfg.cacheTTL <= 0 || limit <= 0 {
 		return
 	}
-	refreshesPerHour := int(time.Hour / cfg.cacheTTL)
-	for _, p := range cfg.projects {
-		rest := (legacyRESTCallsPerRefresh + max(len(p.Periods), 1)) * refreshesPerHour
-		_, mcp := effectiveMCPCallBudget(p, cfg)
-		if mcp <= 0 || mcp > hyperpingMCPCallsPerHour {
-			mcp = hyperpingMCPCallsPerHour
-		}
-		if rest+mcp <= defaultRESTQuotaPerHour {
-			continue
-		}
-		logger.Warn("legacy cache mode may exceed Hyperping's default REST quota of 800 requests an hour (MCP calls count toward it); use --cache-mode=tiered, raise --cache-ttl, or lower mcpCallsPerHour, unless this project's quota is raised",
-			"project", p.ID,
-			"cache_ttl", cfg.cacheTTL.String(),
-			"rest_calls_per_hour", rest,
-			"mcp_calls_per_hour", mcp,
-			"estimated_total_per_hour", rest+mcp,
-		)
+	rest := (legacyRESTCallsPerRefresh + max(len(p.Periods), 1)) * int(time.Hour/cfg.cacheTTL)
+	_, mcp := effectiveMCPCallBudget(p, cfg)
+	if mcp <= 0 || mcp > hyperpingMCPCallsPerHour {
+		mcp = hyperpingMCPCallsPerHour
+	}
+	fields := []any{
+		"project", p.ID, "quota_per_hour", limit, "cache_ttl", cfg.cacheTTL.String(),
+		"rest_calls_per_hour", rest, "mcp_calls_per_hour", mcp,
+	}
+	switch {
+	case rest > limit:
+		logger.Warn("legacy cache mode: REST calls alone exceed the project's Hyperping quota, so monitoring data will be rejected for part of each hour; use --cache-mode=tiered or raise --cache-ttl", fields...)
+	case rest+mcp > limit:
+		logger.Warn("legacy cache mode: REST plus MCP calls exceed the project's Hyperping quota; MCP calls will be held back so the up/down data keeps working, and per-monitor MCP values refresh more slowly. Use --cache-mode=tiered, raise --cache-ttl or lower mcpCallsPerHour", fields...)
 	}
 }
 

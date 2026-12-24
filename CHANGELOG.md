@@ -6,11 +6,32 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Legacy cache mode logs a startup warning for each project whose estimated
-  REST calls per hour (5 list calls plus one per report period, every
-  `--cache-ttl`) plus its MCP budget exceed Hyperping's default REST quota
-  of 800 an hour, and suggests `--cache-mode=tiered`, a longer
-  `--cache-ttl` or a lower `mcpCallsPerHour`.
+- **The exporter reads each project's REST quota from Hyperping.** Every
+  response's `ratelimit` header is exported as
+  `hyperping_api_rate_limit_limit`, `hyperping_api_rate_limit_remaining`
+  and `hyperping_api_rate_limit_reset_seconds`. The server counts every
+  client of the project, so this holds across restarts, rolling updates and
+  replicas.
+- **MCP calls yield to REST.** MCP calls count toward the REST quota. Before
+  each one, the exporter keeps back what its own REST calls (the up/down
+  data) are projected to need until the quota resets, plus 2% of the limit.
+  When there is no room left, MCP calls are skipped until the reset (values
+  stay stale, counted in `hyperping_mcp_calls_deferred_total`), with one
+  warning when that starts and one line when it ends.
+- Legacy cache mode warns, once the first response shows the project's real
+  quota, when its projected REST calls (5 list calls plus one per report
+  period, every `--cache-ttl`) plus its MCP budget don't fit, and says
+  whether REST alone is over. A raised quota gives no warning.
+
+### Changed
+
+- Response time and MTTA are fetched with one call each for the whole
+  project, as the tools ask, instead of one per 50 monitors (batches only
+  above 1000 monitors). A full warm refresh costs N + 3 calls, leaving 2
+  more calls per refresh for anomalies at 68 monitors.
+- The API and MCP HTTP clients use a transport that mirrors the SDK's
+  defaults (connection pool limits, TLS 1.2 floor, AEAD-only cipher
+  suites); the SDK still refuses non-HTTPS targets.
 
 ## [1.10.0] - 2026-12-24
 
